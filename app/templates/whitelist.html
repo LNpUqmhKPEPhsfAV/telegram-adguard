@@ -1,0 +1,117 @@
+{% extends "base.html" %}
+{% from "_macros.html" import pager %}
+{% block title %}白名单{% endblock %}
+{% block page_title %}白名单{% endblock %}
+
+{% block content %}
+<div class="page-stack">
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>添加白名单</h2>
+        <p class="card-sub">白名单用户的消息不做拦截检查。仅豁免后续消息，不会解除已有的禁言或封禁。</p>
+      </div>
+    </div>
+    <div class="card-body">
+      <form method="post" action="/whitelist/add" class="add-form">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="field">
+          <label for="wl-user">用户 / 频道 ID</label>
+          <input id="wl-user" name="user_id" type="text" inputmode="numeric" value="{{ prefill_user_id }}" placeholder="例如 123456789" required>
+        </div>
+        <div class="field">
+          <label for="wl-chat">生效范围</label>
+          <select id="wl-chat" name="chat_id">
+            <option value="">全局（所有群）</option>
+            {% for group in groups %}
+            <option value="{{ group.chat_id }}">{{ group.title or (('@' ~ group.username) if group.username else ('群 ' ~ group.chat_id)) }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="field field-days">
+          <label for="wl-days">有效天数（0 = 永久）</label>
+          <input id="wl-days" name="days" type="number" min="0" max="3650" value="0" required>
+        </div>
+        <div class="field reason-field">
+          <label for="wl-reason">原因</label>
+          <input id="wl-reason" name="reason" type="text" maxlength="300" placeholder="例如：人工复核为正常成员">
+        </div>
+        <div class="filter-actions">
+          <button class="btn btn-primary" type="submit">添加 / 更新白名单</button>
+        </div>
+      </form>
+      <p class="form-note">同一用户、同一范围已有有效白名单时会更新原记录。频道 ID 通常以 -100 开头，可直接填写。</p>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>白名单列表 <span class="count">共 {{ whitelist.total }} 条</span></h2>
+        <p class="card-sub">过期记录由 bot 后台任务自动清理；清理前仍会显示「已过期」</p>
+      </div>
+    </div>
+    <div class="card-body table-filter-body">
+      <form class="filters" method="get" action="/whitelist" role="search">
+        <div class="field grow">
+          <label for="wl-q">搜索白名单</label>
+          <input id="wl-q" name="q" type="search" value="{{ q }}" placeholder="用户名、用户 ID 或原因">
+        </div>
+        <div class="filter-actions">
+          <button class="btn btn-primary" type="submit">搜索</button>
+          <a class="btn btn-ghost" href="/whitelist">重置</a>
+        </div>
+      </form>
+    </div>
+
+    {% if whitelist["items"] %}
+    <div class="table-wrap">
+      <table class="data">
+        <thead>
+          <tr>
+            <th>用户 / 频道 ID</th>
+            <th>生效范围</th>
+            <th>原因</th>
+            <th>添加人 / 时间</th>
+            <th>有效期</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for item in whitelist["items"] %}
+          <tr>
+            <td>
+              <div class="actor-name">{{ ('@' ~ item.username) if item.username else ('ID ' ~ item.user_id) }}</div>
+              {% if item.username %}<div class="muted small">ID {{ item.user_id }}</div>{% endif %}
+            </td>
+            <td>{% if item.chat_id is none %}<span class="badge badge-info">全局</span>{% else %}<span class="badge badge-neutral">{{ item.scope_label }}</span>{% endif %}</td>
+            <td><div class="prewrap">{{ item.reason or '—' }}</div></td>
+            <td><div>{{ item.added_by or '—' }}</div><div class="muted small">{{ item.created_at|dt_short }}</div></td>
+            <td>
+              {% if item.expired %}<span class="badge badge-warn">已过期</span>
+              {% elif item.expires_at %}<span class="badge badge-neutral">临时</span>{% else %}<span class="badge badge-success">永久</span>{% endif %}
+              <div class="muted small">{% if item.expires_at %}至 {{ item.expires_at|dt_short }}{% else %}不过期{% endif %}</div>
+            </td>
+            <td>
+              <form method="post" action="/whitelist/{{ item.id }}/delete" data-confirm="确认移除白名单 #{{ item.id }}？此操作不会撤销已有的禁言或封禁。">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="next" value="{{ whitelist_next }}">
+                <button type="submit" class="btn btn-sm btn-danger">移除</button>
+              </form>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {{ pager(whitelist, prev_url, next_url, '条白名单') }}
+    {% else %}
+    <div class="empty">
+      <strong>{% if q %}没有匹配的白名单{% else %}还没有白名单{% endif %}</strong>
+      <span>{% if q %}换个关键词试试。{% else %}在上方添加需要豁免的用户或频道 ID。{% endif %}</span>
+      {% if q %}<a class="btn btn-sm" href="/whitelist">清空搜索</a>{% endif %}
+    </div>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

@@ -1,0 +1,56 @@
+# Nginx reverse proxy for AdGuard WebUI (example).
+# 1. Replace adguard.example.com and the certificate paths.
+# 2. Keep docker-compose's published port on 127.0.0.1 (the default).
+# 3. Set WEBUI_COOKIE_SECURE=true in .env and recreate the webui container.
+# 4. Test and reload:  nginx -t && systemctl reload nginx
+#
+# The login session is a signed cookie backed by WEBUI_SECRET_KEY. Terminate
+# TLS here; do not expose port 8080 directly to the public internet.
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name adguard.example.com;
+
+    # Allow the ACME HTTP-01 challenge used by certbot, redirect the rest.
+    location ^~ /.well-known/acme-challenge/ {
+        root /var/www/html;
+    }
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name adguard.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/adguard.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/adguard.example.com/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_timeout 1d;
+
+    # Optional IP allowlist / basic auth can be added here while testing.
+    # allow 203.0.113.10;
+    # deny all;
+
+    client_max_body_size 2m;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host $host;
+
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 30s;
+        proxy_buffering on;
+    }
+}

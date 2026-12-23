@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>登录 · AdGuard 控制台</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/app.js" defer></script>
+</head>
+<body class="login-body">
+  <main class="login-wrap">
+    <div class="login-logo" aria-hidden="true">A</div>
+    <h1>AdGuard 控制台</h1>
+    <p class="login-sub">Telegram 群广告治理 · 管理后台</p>
+
+    <form class="login-card" method="post" action="/login" autocomplete="off">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="next" value="{{ next_url }}">
+      {% if error %}
+      <div class="alert alert-error" role="alert">{{ error }}</div>
+      {% endif %}
+      {% if flash %}
+      <div class="alert alert-{{ flash.level }}" role="status">{{ flash.text }}</div>
+      {% endif %}
+      <div class="field">
+        <label for="login-username">管理员账号</label>
+        <input id="login-username" name="username" type="text" value="{{ username_value }}" autocomplete="username" required autofocus>
+      </div>
+      <div class="field">
+        <label for="login-password">密码</label>
+        <input id="login-password" name="password" type="password" autocomplete="current-password" required>
+      </div>
+      <button class="btn btn-primary btn-block" type="submit">登录</button>
+    </form>
+
+    <p class="login-foot">
+      仅限授权管理员使用 · 登录状态由签名 Cookie 保存<br>
+      凭据来自环境变量 WEBUI_USERNAME / WEBUI_PASSWORD
+    </p>
+  </main>
+</body>
+</html>

@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block title %}阈值与开关{% endblock %}
+{% block page_title %}阈值与开关{% endblock %}
+
+{% block content %}
+<form method="post" action="/settings" class="settings-form" id="settings-form">
+  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+  <div class="page-stack">
+    {% for group in setting_groups %}
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>{{ group.name }}</h2>
+          <p class="card-sub">
+            {% if group.name == '判定' %}模型只看可疑消息，阈值越高越保守{% elif group.name == '处置' %}按累计 strikes 自动升级禁言与封禁{% elif group.name == '观察期' %}新成员严查、老成员放宽，并控制账号池保留时间{% endif %}
+          </p>
+        </div>
+      </div>
+      <div class="card-body">
+        <div class="settings-grid">
+          {% for field in group.fields %}
+          <div class="field{% if field.kind == 'bool' %} field-check{% endif %}">
+            {% if field.kind == 'bool' %}
+            <label class="switch-row" for="set-{{ field.key }}">
+              <input class="switch-input" id="set-{{ field.key }}" name="{{ field.key }}" type="checkbox"{% if field.value %} checked{% endif %}>
+              <span class="switch-track" aria-hidden="true"></span>
+              <span class="switch-label">{{ field.label }}</span>
+            </label>
+            {% elif field.kind == 'select' %}
+            <label for="set-{{ field.key }}">{{ field.label }}</label>
+            <select id="set-{{ field.key }}" name="{{ field.key }}">
+              {% for value, text in field.choices %}
+              <option value="{{ value }}"{% if field.value == value %} selected{% endif %}>{{ text }}</option>
+              {% endfor %}
+            </select>
+            {% else %}
+            <label for="set-{{ field.key }}">{{ field.label }}</label>
+            <input id="set-{{ field.key }}" name="{{ field.key }}" type="number" value="{{ field.value }}"{% if field.min is not none %} min="{{ field.min }}"{% endif %}{% if field.max is not none %} max="{{ field.max }}"{% endif %}{% if field.step is not none %} step="{{ field.step }}"{% endif %} required>
+            {% endif %}
+            <span class="hint">{{ field.help }}</span>
+          </div>
+          {% endfor %}
+        </div>
+      </div>
+    </section>
+    {% endfor %}
+
+    <div class="save-bar card">
+      <p class="save-note">保存后写入 SQLite，机器人从下一条消息起即时生效。环境变量只在首次初始化时提供默认值。</p>
+      <button class="btn btn-primary" type="submit">保存设置</button>
+    </div>
+  </div>
+</form>
+{% endblock %}

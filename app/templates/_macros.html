@@ -1,0 +1,17 @@
+{% macro pager(data, prev_url, next_url, unit='条记录') %}
+<div class="pager">
+  <span class="pager-info">共 {{ data.total }} {{ unit }} · 第 {{ data.page }} / {{ data.pages }} 页</span>
+  <div class="page-buttons">
+    {% if data.page > 1 %}
+    <a class="btn btn-sm" href="{{ prev_url }}" rel="prev">上一页</a>
+    {% else %}
+    <span class="btn btn-sm disabled" aria-disabled="true">上一页</span>
+    {% endif %}
+    {% if data.page < data.pages %}
+    <a class="btn btn-sm" href="{{ next_url }}" rel="next">下一页</a>
+    {% else %}
+    <span class="btn btn-sm disabled" aria-disabled="true">下一页</span>
+    {% endif %}
+  </div>
+</div>
+{% endmacro %}

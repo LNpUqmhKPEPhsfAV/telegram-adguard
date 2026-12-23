@@ -1,0 +1,175 @@
+{% extends "base.html" %}
+{% from "_macros.html" import pager %}
+{% block title %}拦截日志{% endblock %}
+{% block page_title %}拦截日志{% endblock %}
+
+{% block content %}
+<div class="page-stack">
+  <section class="card">
+    <div class="card-body">
+      <form class="filters" method="get" action="/logs" role="search">
+        <div class="field grow">
+          <label for="log-q">搜索</label>
+          <input id="log-q" name="q" type="search" value="{{ filters.q }}" placeholder="原文、用户名、用户 ID、原因、消息 ID">
+        </div>
+        <div class="field">
+          <label for="log-category">分类</label>
+          <select id="log-category" name="category">
+            <option value="">全部分类</option>
+            {% for key, label in category_options %}
+            <option value="{{ key }}"{% if filters.category == key %} selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="field">
+          <label for="log-source">来源</label>
+          <select id="log-source" name="source">
+            <option value="">全部来源</option>
+            {% for key, label in source_options %}
+            <option value="{{ key }}"{% if filters.source == key %} selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="field">
+          <label for="log-restored">恢复状态</label>
+          <select id="log-restored" name="restored">
+            {% for key, label in restored_options %}
+            <option value="{{ key }}"{% if filters.restored == key %} selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="field">
+          <label for="log-chat">群组</label>
+          <select id="log-chat" name="chat_id">
+            <option value="">全部群组</option>
+            {% for group in groups %}
+            <option value="{{ group.chat_id }}"{% if filters.chat_id == group.chat_id %} selected{% endif %}>{{ group.title or (('@' ~ group.username) if group.username else ('群 ' ~ group.chat_id)) }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="field field-date">
+          <label for="log-date">日期（UTC）</label>
+          <input id="log-date" name="date" type="date" value="{{ filters.date }}">
+        </div>
+        <div class="filter-actions">
+          <button class="btn btn-primary" type="submit">筛选</button>
+          <a class="btn btn-ghost" href="/logs">重置</a>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>共 {{ logs.total }} 条记录</h2>
+        <p class="card-sub">每页 {{ page_size }} 条 · 展开「详情」查看原文、归一化文本与模型理由</p>
+      </div>
+      <span class="badge badge-neutral">按时间倒序</span>
+    </div>
+
+    {% if logs["items"] %}
+    <div class="table-wrap">
+      <table class="data logs-table">
+        <thead>
+          <tr>
+            <th>时间 / 群组</th>
+            <th>来源 / 账号</th>
+            <th>内容与详情</th>
+            <th>判定</th>
+            <th>处置</th>
+            <th>恢复</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for log in logs["items"] %}
+          <tr>
+            <td class="nowrap">
+              <span class="tabular">{{ log.created_at|dt_seconds }}</span>
+              <div class="muted small">#{{ log.id }} · {{ log.chat_title or log.chat_id }}</div>
+            </td>
+            <td>
+              <div class="badges">
+                <span class="badge badge-{{ log.source|source_tone }}">{{ log.source|source_label }}</span>
+                {% if log.actor_type == 'channel' %}<span class="badge badge-info">频道马甲</span>{% endif %}
+                {% if log.forward_origin %}<span class="badge badge-info">转发</span>{% endif %}
+              </div>
+              <div class="actor-name">{{ log.display_name or (('@' ~ log.username) if log.username else ('ID ' ~ log.user_id)) }}</div>
+              <div class="muted small">{% if log.username %}@{{ log.username }} · {% endif %}ID {{ log.user_id }}</div>
+              {% if log.sender_chat_title and log.actor_type == 'channel' %}
+              <div class="muted small">来自频道：{{ log.sender_chat_title }}</div>
+              {% endif %}
+            </td>
+            <td class="log-content">
+              {% if log.original_text %}
+              <div class="log-text clamp-2">{{ log.original_text }}</div>
+              {% elif log.media_type == 'photo' %}
+              <div class="muted">［图片消息］</div>
+              {% else %}
+              <div class="muted">（无文本）</div>
+              {% endif %}
+              <details class="log-details">
+                <summary>查看详情与理由</summary>
+                <dl class="kv">
+                  <dt>群组</dt><dd>{{ log.chat_title or log.chat_id }}（{{ log.chat_id }}）</dd>
+                  <dt>原文</dt><dd class="prewrap">{{ log.original_text or '—' }}</dd>
+                  <dt>归一化</dt><dd class="prewrap">{{ log.normalized_text or '—' }}</dd>
+                  <dt>模型</dt><dd>{{ log.model or '未调用（账号池 / 预过滤命中）' }}{% if log.cached %} · 命中缓存{% endif %}</dd>
+                  <dt>理由</dt><dd class="prewrap">{{ log.reason or '—' }}</dd>
+                  {% if log.prefilter_reason %}<dt>预过滤</dt><dd>{{ log.prefilter_reason }}</dd>{% endif %}
+                  {% if log.forward_origin %}<dt>转发来源</dt><dd>{{ log.forward_origin }}</dd>{% endif %}
+                  {% if log.media_type %}<dt>媒体</dt><dd>{{ log.media_type }}{% if log.media_file_unique_id %} · {{ log.media_file_unique_id }}{% endif %}</dd>{% endif %}
+                  {% if log.delete_error %}<dt>删除错误</dt><dd class="text-danger">{{ log.delete_error }}</dd>{% endif %}
+                  {% if log.punishment_error %}<dt>处罚错误</dt><dd class="text-danger">{{ log.punishment_error }}</dd>{% endif %}
+                  {% if log.restored_at %}<dt>误杀恢复</dt><dd>{{ log.restored_at|dt_full }} · {{ log.restored_by or '—' }}{% if log.restored_message_id %} · 重发消息 #{{ log.restored_message_id }}{% endif %}</dd>{% endif %}
+                </dl>
+              </details>
+            </td>
+            <td>
+              <span class="badge badge-neutral">{{ log.category|category_label }}</span>
+              <div class="score-line tabular">
+                {% if log.score is not none %}
+                <strong>{{ '%.2f'|format(log.score) }}</strong>{% if log.threshold is not none %}<span class="muted"> / 阈值 {{ '%.2f'|format(log.threshold) }}</span>{% endif %}
+                {% else %}
+                <strong>池命中</strong>
+                {% endif %}
+              </div>
+              {% if log.cached %}<span class="badge badge-info">缓存</span>{% endif %}
+            </td>
+            <td>
+              <span class="badge badge-{{ log.punishment|punishment_tone }}">{{ log.punishment|punishment_label }}</span>
+              <div class="action-flags">
+                {% if log.delete_ok %}<span class="flag flag-ok">已删除</span>{% elif log.message_id %}<span class="flag flag-muted">未删除</span>{% endif %}
+                {% if log.strike_applied %}<span class="flag flag-warn">记 strike</span>{% endif %}
+                {% if log.punishment_ok and log.punishment != 'delete_only' %}<span class="flag flag-ok">已执行</span>{% endif %}
+              </div>
+            </td>
+            <td class="restore-cell">
+              {% if log.restored_at %}
+              <span class="badge badge-success">已恢复</span>
+              <div class="muted small">{{ log.restored_at|dt_short }}<br>{{ log.restored_by or '—' }}</div>
+              {% else %}
+              <span class="badge badge-danger">未恢复</span>
+              <form method="post" action="/logs/{{ log.id }}/restore" class="restore-form" data-confirm="确认把日志 #{{ log.id }} 标记为误杀并恢复？将撤回处罚（拒绝入群除外）、重发原消息并回喂样本库。">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="next" value="{{ restore_next }}">
+                <button type="submit" class="btn btn-sm btn-primary">一键恢复</button>
+              </form>
+              {% endif %}
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {{ pager(logs, prev_url, next_url, '条记录') }}
+    {% else %}
+    <div class="empty">
+      <strong>没有符合条件的日志</strong>
+      <span>尝试调整搜索词或清空筛选条件。</span>
+      <a class="btn btn-sm" href="/logs">清空筛选</a>
+    </div>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

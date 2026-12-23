@@ -1,0 +1,52 @@
+name: telegram-adguard
+
+x-app-env: &app-env
+  DATABASE_PATH: /app/data/adguard.db
+
+services:
+  # Long-polling Telegram bot. No inbound port is needed.
+  bot:
+    build: .
+    image: telegram-adguard:local
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      <<: *app-env
+    volumes:
+      - adguard_data:/app/data
+    command: ["python", "-m", "app.bot"]
+    stop_grace_period: 20s
+
+  # FastAPI WebUI. Published on host loopback only; put Nginx in front for HTTPS.
+  webui:
+    build: .
+    image: telegram-adguard:local
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      <<: *app-env
+      WEBUI_HOST: 0.0.0.0
+      WEBUI_PORT: "8080"
+    depends_on:
+      bot:
+        condition: service_started
+    ports:
+      - "127.0.0.1:${WEBUI_BIND_PORT:-8080}:8080"
+    volumes:
+      - adguard_data:/app/data
+    command: ["python", "-m", "app.webui"]
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  adguard_data:

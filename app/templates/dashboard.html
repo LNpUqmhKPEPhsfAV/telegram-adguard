@@ -1,0 +1,183 @@
+{% extends "base.html" %}
+{% block title %}运行概览{% endblock %}
+{% block page_title %}运行概览{% endblock %}
+
+{% block content %}
+<div class="page-stack">
+  <div class="kpi-grid">
+    <article class="kpi kpi-teal">
+      <span class="kpi-label">今日拦截判定</span>
+      <strong class="kpi-value">{{ today.ads_detected }}</strong>
+      <span class="kpi-hint">今日已观察 {{ today.total_messages }} 条群消息</span>
+    </article>
+    <article class="kpi kpi-blue">
+      <span class="kpi-label">今日删除消息</span>
+      <strong class="kpi-value">{{ today.deleted }}</strong>
+      <span class="kpi-hint">成功删除，含频道身份与转发消息</span>
+    </article>
+    <article class="kpi kpi-amber">
+      <span class="kpi-label">今日禁言</span>
+      <strong class="kpi-value">{{ today.muted }}</strong>
+      <span class="kpi-hint">strikes 达标或账号池命中</span>
+    </article>
+    <article class="kpi kpi-red">
+      <span class="kpi-label">今日封禁</span>
+      <strong class="kpi-value">{{ today.banned }}</strong>
+      <span class="kpi-hint">成员封禁与频道身份封禁</span>
+    </article>
+  </div>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>今日运行效率</h2>
+        <p class="card-sub">先本地预过滤，再按需调用模型，结果缓存避免重复计费</p>
+      </div>
+      <div class="card-tools">
+        <a href="/logs?restored=no">未恢复日志</a>
+        <span class="sep">·</span>
+        <a href="/pool">账号池 {{ pool_total }}</a>
+        <span class="sep">·</span>
+        <a href="/whitelist">白名单 {{ whitelist_total }}</a>
+      </div>
+    </div>
+    <div class="card-body">
+      <div class="run-strip">
+        <div class="run-chip"><span>预过滤跳过</span><strong>{{ today.prefilter_skipped }}</strong></div>
+        <div class="run-chip"><span>模型调用</span><strong>{{ today.model_calls }}</strong></div>
+        <div class="run-chip"><span>缓存命中</span><strong>{{ today.cache_hits }}</strong></div>
+        <div class="run-chip"><span>AI 失败</span><strong class="{% if today.ai_failures %}text-danger{% endif %}">{{ today.ai_failures }}</strong></div>
+        <div class="run-chip"><span>账号池限制</span><strong>{{ today.pool_restricted }}</strong></div>
+        <div class="run-chip"><span>误杀已恢复</span><strong>{{ today.restored }}</strong></div>
+      </div>
+      {% if today.ai_failures %}
+      <div class="alert alert-warning alert-inline" role="status">
+        有 {{ today.ai_failures }} 次模型调用失败。失败时不会删除消息，请检查 AI_API_KEY、AI_BASE_URL 或模型服务状态。
+      </div>
+      {% endif %}
+    </div>
+  </section>
+
+  <div class="dash-grid">
+    <section class="card">
+      <div class="card-head">
+        <div>
+          <h2>近 7 日广告判定</h2>
+          <p class="card-sub">按 {{ tz_name }} 本地日期统计 · 悬停柱子查看当天明细</p>
+        </div>
+        <span class="badge badge-neutral">{{ today_label }}</span>
+      </div>
+      <div class="card-body">
+        <div class="bars" role="img" aria-label="近 7 日每日广告判定数量柱状图">
+          {% for row in trend %}
+          <div class="bar-col" title="{{ row.day }}：广告判定 {{ row.ads_detected }}，总消息 {{ row.total_messages }}，预过滤跳过 {{ row.prefilter_skipped }}">
+            <span class="bar-value">{{ row.ads_detected }}</span>
+            <div class="bar-area">
+              <div class="bar{% if row.ads_detected == 0 %} bar-empty{% endif %}" style="height: {{ row.height }}%"></div>
+            </div>
+            <span class="bar-label">{{ row.day[5:] }}</span>
+          </div>
+          {% endfor %}
+        </div>
+      </div>
+    </section>
+
+    <div class="side-stack">
+      <section class="card">
+        <div class="card-head">
+          <div>
+            <h2>分类占比</h2>
+            <p class="card-sub">近 7 日已拦截记录</p>
+          </div>
+        </div>
+        <div class="card-body">
+          {% if categories %}
+          {% for cat in categories %}
+          <div class="dist-row">
+            <div class="dist-top">
+              <span class="dist-name"><span class="dist-dot" style="background: {{ cat.color }}"></span>{{ cat.label }}</span>
+              <span class="dist-num"><strong>{{ cat.count }}</strong><span class="muted">{{ cat.pct }}%</span></span>
+            </div>
+            <div class="dist-track"><span class="dist-fill" style="width: {{ cat.pct }}%; background: {{ cat.color }}"></span></div>
+          </div>
+          {% endfor %}
+          {% else %}
+          <div class="empty empty-compact">
+            <strong>暂无拦截记录</strong>
+            <span>有消息被判定为广告后，这里会显示分类分布。</span>
+          </div>
+          {% endif %}
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-head">
+          <h2>当前判定策略</h2>
+          <a class="small-link" href="/settings">修改</a>
+        </div>
+        <div class="rule-list">
+          <div class="rule"><span>模型判定阈值</span><strong>{{ '%.2f'|format(settings.threshold) }}</strong></div>
+          <div class="rule"><span>禁言 / 封禁 strikes</span><strong>{{ settings.mute_after_strikes }} / {{ settings.ban_after_strikes }}</strong></div>
+          <div class="rule"><span>新成员观察期</span><strong>{{ settings.new_member_hours }}h · 前 {{ settings.new_member_messages }} 条</strong></div>
+          <div class="rule"><span>AI 判断 / 图片识别</span><strong>{{ '开启' if settings.ai_enabled else '关闭' }} · {{ image_mode_label }}</strong></div>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>最新拦截记录</h2>
+        <p class="card-sub">展示最近 6 条，完整原文与模型理由在日志页</p>
+      </div>
+      <a class="btn btn-sm" href="/logs">全部日志</a>
+    </div>
+    {% if latest %}
+    <div class="table-wrap">
+      <table class="data">
+        <thead>
+          <tr>
+            <th>时间</th>
+            <th>账号 / 来源</th>
+            <th>内容与理由</th>
+            <th>判定</th>
+            <th>处置</th>
+            <th>状态</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for log in latest %}
+          <tr>
+            <td class="nowrap">
+              <span class="tabular">{{ log.created_at|dt_short }}</span>
+              <div class="muted small">#{{ log.id }} · {{ log.chat_title or log.chat_id }}</div>
+            </td>
+            <td>
+              <div class="actor-name">{{ log.display_name or (('@' ~ log.username) if log.username else ('ID ' ~ log.user_id)) }}</div>
+              <div class="badges"><span class="badge badge-{{ log.source|source_tone }}">{{ log.source|source_label }}</span></div>
+            </td>
+            <td>
+              <div class="log-text clamp-2">{{ log.original_text or ('［图片消息］' if log.media_type == 'photo' else '（无文本）') }}</div>
+              <div class="muted small clamp-1">{{ log.reason or '—' }}</div>
+            </td>
+            <td>
+              <span class="badge badge-neutral">{{ log.category|category_label }}</span>
+              <div class="muted small tabular">{% if log.score is not none %}score {{ '%.2f'|format(log.score) }}{% else %}池命中{% endif %}</div>
+            </td>
+            <td><span class="badge badge-{{ log.punishment|punishment_tone }}">{{ log.punishment|punishment_label }}</span></td>
+            <td>{% if log.restored_at %}<span class="badge badge-success">已恢复</span>{% else %}<span class="badge badge-danger">未恢复</span>{% endif %}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <div class="empty">
+      <strong>还没有拦截记录</strong>
+      <span>bot 开始处理群消息后，处置记录与误杀恢复都会出现在这里。</span>
+    </div>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

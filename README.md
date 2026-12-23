@@ -1,0 +1,298 @@
+# AdGuard — Telegram 群广告管理 Bot
+
+基于 **python-telegram-bot + DeepSeek/OpenAI 兼容接口 + FastAPI + SQLite** 的群广告治理工具。先本地预过滤，只把可疑消息送给模型；命中后删消息、累计 strikes、禁言/封禁，并把广告样本写入账号池，供后续入群拦截。所有删除与处置都留日志，误杀可在 WebUI 或 `/restore` 一键恢复并回喂样本。
+
+> 本仓库是可部署的 MVP+：文本预过滤、模型判断、删除/处罚、账号池、白名单、新成员观察期、转发/频道马甲、图片与入群简介检查、管理命令、WebUI、Docker Compose 与 Nginx 反代示例均已实现。**尚未在真实 Telegram 群、真实模型 API 或 Docker 主机上做过端到端联调**，上线前请先按[上线前验证](#上线前验证)在小号测试群试运行。
+
+---
+
+## 功能一览
+
+| 模块 | 行为 |
+|---|---|
+| 本地预过滤 | 关键词、链接、邮箱、手机号、QQ/Telegram 联系方式、@、价格/收益数字、emoji 密度、零宽字符、全角/同形字、常见谐音/拆字变体；正常闲聊直接跳过模型 |
+| 模型判断 | OpenAI 兼容 `chat/completions`；提示词要求返回 `{"is_ad": bool, "score": 0–1, "reason": str, "category": str}`；只认 `is_ad=true` 且 `score >= threshold` |
+| 结果缓存 | 文本与图片结果写入 SQLite；key 含模型、提示词版本、strict、文案与最近误杀反馈；相同内容不重复计费 |
+| 处置 | 删除命中消息；同一成员在同一群累计 strikes，达到 `mute_after_strikes` 禁言、达到 `ban_after_strikes` 封禁；频道马甲封禁 sender_chat |
+| 账号池 | 命中后记录 user ID、用户名、广告样本、分类、分数、次数、最近命中与过期时间；新成员入群、入群申请先查池；过期由后台清理 |
+| 白名单与申诉 | 群内 `/whitelist`、`/unban`，或 WebUI 手动解封/加白；支持全局或按群范围、到期时间 |
+| 误杀恢复 | WebUI 日志页或 `/restore <日志ID>`：重发原消息（文字/图片）、解除禁言/封禁、回滚 strike 与账号池计数、把原文写入误杀样本，并用于后续模型提示 |
+| 观察期 | 新成员入群后的前 `new_member_messages` 条消息 **或** 前 `new_member_hours` 小时内严查（两者任一满足即可）；老成员放宽 |
+| 转发/频道马甲 | 使用 `sender_chat` 作为处置对象；转发、频道身份消息强制送审；频道命中封禁 sender_chat |
+| 图片 | 可选视觉模型；按 `image_scan_mode` 对可疑/全部图片送审，识别二维码、广告图等；无视觉模型时跳过图片，不影响文字链路 |
+| 入群资料 | 启用入群申请（Join Request）时，检查可见的申请简介 `bio`，并尝试用视觉模型检查头像；命中则拒绝入群申请并记日志/样本 |
+| 管理命令 | `/ban` `/unban` `/whitelist` `/restore` `/stats` `/help`，仅群管理员可用 |
+| WebUI | 登录鉴权、CSRF 防护、HttpOnly + SameSite=Lax 会话 Cookie；概览图表、拦截日志与筛选、一键恢复、账号池与解封、白名单、阈值与开关 |
+| 部署 | Docker Compose 双容器共享 SQLite 数据卷；环境变量配置；Nginx HTTPS 反代示例 |
+
+---
+
+## 架构
+
+```text
+Telegram 群
+   │  long polling
+   ▼
+bot 容器 (python-telegram-bot)
+   ├─ 本地预过滤 / 归一化
+   ├─ 可疑 → AI 文本/视觉模型（OpenAI 兼容）
+   ├─ 删消息、禁言、封禁、记录 strikes
+   ├─ 删除日志、账号池、白名单、反馈样本
+   └─ /ban /unban /whitelist /restore /stats
+          │
+          ▼
+   SQLite (WAL)  ← 共享命名卷 adguard_data
+          ▲
+webui 容器 (FastAPI + Jinja2 + Chart.js 静态文件)
+   └─ 登录 → 概览 / 日志 / 账号池 / 白名单 / 设置
+```
+
+- `app/bot.py`：Telegram 事件处理与命令；`app/prefilter.py`、`app/normalize.py`：本地判定；`app/ai.py`：模型调用、JSON 解析与缓存；`app/repository.py`：SQLite 访问；`app/admin_actions.py`：恢复/解封的 Telegram 与 DB 联动；`app/webui.py`：Web 应用。
+- 文本模型默认 `AI_BASE_URL=https://api.deepseek.com`、`AI_MODEL=deepseek-chat`，改这两个即可换任意 OpenAI 兼容服务。
+- **bot 使用 long polling，不需要公网 webhook。** WebUI 默认只监听宿主机 `127.0.0.1:${WEBUI_BIND_PORT:-8080}`，通过 Nginx 暴露 HTTPS。
+
+---
+
+## 快速开始（VPS / Docker Compose）
+
+前置：一台可运行 Docker Engine + Compose v2 的 Linux 主机；Telegram bot；模型 API key。
+
+### 1. 准备 Telegram Bot
+
+1. 向 [@BotFather](https://t.me/BotFather) 发送 `/newbot`，保存 `BOT_TOKEN`。
+2. 把 bot 拉进群，并设为**管理员**。至少授予：
+   - **删除消息**（删广告、恢复时不依赖此项但日常需要）
+   - **封禁用户**
+   - **限制成员**（禁言）
+   - 若使用入群申请：**邀请用户**（接收/拒绝 join request）
+   - 可选：**删除并封禁** 用于直接封禁频道身份（`banChatSenderChat` 需要对应管理员权限）
+3. **隐私模式**：bot 作为群管理员才会收到全部普通群消息；如果取消管理员或关闭隐私模式，普通消息会收不到，预过滤不会生效。请保持管理员身份。
+4. 把 bot 加入群后，在群里发一条消息，并在群里执行 `/stats` 或 `/help` 验证已连接。只有**当前群管理员**能使用管理命令。
+
+> 群内匿名管理员消息与关联频道自动转发会被跳过，避免误伤群自身；以频道身份发言的普通成员/频道、非自动转发的广告帖仍会送审。
+
+### 2. 配置环境变量
+
+```bash
+git clone <your-repo> telegram-adguard && cd telegram-adguard
+cp .env.example .env
+# 编辑 .env：至少替换 BOT_TOKEN、AI_API_KEY、WEBUI_PASSWORD、WEBUI_SECRET_KEY
+openssl rand -hex 32     # 生成 WEBUI_SECRET_KEY
+```
+
+`.env` 已被 git 忽略。**不要把真实 token 提交到仓库。** 全部变量与默认值见 [.env.example](.env.example)，关键项：
+
+| 变量 | 说明 |
+|---|---|
+| `BOT_TOKEN` | BotFather 的 token |
+| `AI_API_KEY` / `AI_BASE_URL` / `AI_MODEL` | 文本模型密钥、地址、模型名 |
+| `AI_TIMEOUT_SECONDS` / `AI_JSON_MODE` | 请求超时；JSON mode 遇 400 会自动去掉 `response_format` 重试一次 |
+| `AI_VISION_MODEL` | 视觉模型名；**留空即关闭图片/头像识别**。`AI_VISION_BASE_URL`、`AI_VISION_API_KEY` 留空时回退到文本模型配置 |
+| `AI_VISION_TIMEOUT_SECONDS` / `VISION_MAX_IMAGE_BYTES` | 视觉超时与图片大小上限 |
+| `DATABASE_PATH` | SQLite 路径；compose 内固定为 `/app/data/adguard.db` |
+| `TIMEZONE` | 统计“今日”的时区，默认 `Asia/Shanghai` |
+| `THRESHOLD` | 判定阈值，默认 `0.75`，范围 0.50–0.99 |
+| `AI_ENABLED` / `PREFILTER_ENABLED` | 是否调用模型 / 是否启用预过滤。`AI_ENABLED=false` 时不调用模型，但账号池命中仍会处置 |
+| `IMAGE_SCAN_MODE` | `suspicious`（默认）/ `all` / `off` |
+| `PROFILE_CHECK_ENABLED` | 入群申请简介/头像检查开关 |
+| `CACHE_TTL_MINUTES` / `VISION_CACHE_TTL_MINUTES` | 文本/视觉结果缓存时长（分钟） |
+| `MUTE_AFTER_STRIKES` / `BAN_AFTER_STRIKES` / `MUTE_MINUTES` | 禁言/封禁阈值与禁言时长 |
+| `NEW_MEMBER_HOURS` / `NEW_MEMBER_MESSAGES` | 新成员观察期：入群前 N 条消息或前 N 小时严查（任一满足） |
+| `POOL_TTL_DAYS` / `APPEAL_WHITELIST_DAYS` | 账号池保留天数；解封时默认加白天数 |
+| `WEBUI_USERNAME` / `WEBUI_PASSWORD` | 后台登录账号密码（必填） |
+| `WEBUI_SECRET_KEY` | 会话签名密钥，至少 16 字符，建议 32 字节随机 hex |
+| `WEBUI_SESSION_HOURS` / `WEBUI_COOKIE_SECURE` | 会话时长；HTTPS 反代后设为 `true` |
+| `WEBUI_HOST` / `WEBUI_PORT` / `WEBUI_BIND_PORT` | 容器内监听地址/端口、宿主机回环发布端口（仅 compose） |
+
+> **重要**：`THRESHOLD`、`AI_ENABLED` 等“判定/处置/观察期”环境变量只在**首次启动时**写入数据库默认值。之后请在 WebUI「设置」页修改，**改了 `.env` 不会覆盖已存在的数据库设置**。WebUI 设置保存后从下一条消息起生效。`BOT_TOKEN`、AI 密钥、`DATABASE_PATH` 等基础设施变量仍从环境读取，修改后需重启容器。
+
+### 3. 启动
+
+```bash
+docker compose up -d --build
+docker compose ps
+docker compose logs -f bot       # Ctrl-C 退出日志查看，不会停止容器
+curl -fsS http://127.0.0.1:8080/health
+```
+
+- `bot` 与 `webui` 使用同一镜像、同一个命名卷 `adguard_data`；SQLite 开启 WAL，适合低并发管理读取。
+- WebUI 健康检查：`GET /health` 返回 `{"status": "ok", "service": "adguard-webui"}`（不要求登录，不暴露敏感信息）。
+- 仅需重新构建：`docker compose up -d --build`；更新代码后同样执行。
+- 停止：`docker compose down`（保留数据卷）。**`docker compose down -v` 会删除数据卷和全部数据，慎用。**
+
+### 4. 登录 WebUI
+
+WebUI 默认只绑定 VPS 的回环地址，不能直接从公网打开；本地调试请用 SSH 隧道，例如：
+
+```bash
+ssh -L 8080:127.0.0.1:8080 user@your-vps
+# 本地浏览器打开 http://127.0.0.1:8080
+```
+
+生产环境建议按下一节配置 Nginx HTTPS。用 `.env` 中的 `WEBUI_USERNAME` / `WEBUI_PASSWORD` 登录。
+
+页面：
+- **概览**：今日拦截/删除/恢复、趋势图、分类占比。
+- **拦截日志**：按群、日期、分类、是否已恢复、关键词筛选；展开原文/归一化文本/模型理由/预过滤理由/分数；对误杀点「恢复」。
+- **账号池**：查看样本与命中次数；「解封/释放」会尝试在各已知群解除禁言/封禁、清 strikes 与池记录，并按填写的天数加白。
+- **白名单**：按用户/频道 ID 或已知群添加；可设永久或到期时间；白名单只豁免后续消息，不自动解除已有处罚。
+- **设置**：阈值、AI/预过滤开关、图片模式、观察期、缓存、strikes 阈值、禁言分钟、池 TTL、解封加白天数。
+
+所有写操作都有 CSRF token；恢复日志采用“先成功重发原消息，再解除处罚并回滚数据库”的顺序，重发失败时不会把日志标记为已恢复。解除处罚失败时仍会回滚数据库并在页面提示，必要时用 `/unban` 手动处理。
+
+---
+
+## 管理命令（群管理员）
+
+| 命令 | 作用 |
+|---|---|
+| `/help` | 显示命令说明 |
+| `/ban [用户ID或@username] [原因]` | 封禁用户；也可**回复目标消息**后 `/ban 原因`；目标为频道马甲时封禁频道 |
+| `/unban [用户ID或@username] [加白天数] [原因]` | 解除封禁/禁言、清 strikes 与账号池、可按天数临时加白；`0` 表示不加白 |
+| `/whitelist [用户ID或@username] [天数|0=永久] [原因]` | 加入当前群白名单；可回复目标消息后使用 |
+| `/restore <日志ID>` | 误杀一键恢复：重发消息、解除处罚、回滚计数、回喂误杀样本。日志 ID 在 WebUI 日志页可见 |
+| `/stats` | 当前群今日与近 7 日统计 |
+
+命令在群内回复结果；非管理员会被忽略/拒绝。群管理员、白名单用户与 bot 自身不进入自动审核。回复消息操作按消息作者或频道发送者定位目标。
+
+---
+
+## 反代示例（Nginx + HTTPS）
+
+仓库提供了可直接改域名的 [`deploy/nginx-adguard.conf.example`](deploy/nginx-adguard.conf.example)，核心如下：
+
+```nginx
+server {
+    listen 80;
+    server_name adguard.example.com;
+    location /.well-known/acme-challenge/ { root /var/www/certbot; }
+    location / { return 301 https://$host$request_uri; }
+}
+
+server {
+    listen 443 ssl http2;
+    server_name adguard.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/adguard.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/adguard.example.com/privkey.pem;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "";
+        client_max_body_size 2m;
+    }
+}
+```
+
+步骤（以 Ubuntu + Nginx + certbot 为例）：
+
+1. DNS A/AAAA 记录指向 VPS；`docker-compose.yml` 默认只发布 `127.0.0.1:8080`，公网只能经反代进入。
+2. 申请证书（二选一）：`certbot certonly --standalone -d adguard.example.com`（先停 80 占用）或使用 `certbot --nginx`；把示例里的域名与证书路径改对。
+3. 复制示例到 `/etc/nginx/sites-available/adguard` 并链接到 `sites-enabled`，`nginx -t && systemctl reload nginx`。
+4. `.env` 设置 `WEBUI_COOKIE_SECURE=true`，然后 `docker compose up -d` 重建 webui（环境变量变更需重建容器）。
+5. 防火墙只开放 22/80/443，**不要**把 8080 暴露到公网。
+
+WebUI 自身有登录鉴权、CSRF 校验、安全响应头，以及进程内登录限速：同一 IP + 用户名 5 分钟内最多失败 8 次，超限返回 429，重启后计数清空。面向公网仍建议在 Nginx 加 `limit_req` / fail2ban，或限制来源 IP。
+
+---
+
+## 数据、备份与恢复
+
+- 数据保存在命名卷 `adguard_data`，SQLite 文件 `/app/data/adguard.db`（WAL 模式）。
+- **在线备份**（推荐，用 SQLite backup API 保证 WAL 一致性）：
+
+```bash
+docker compose exec -T webui python -c "import sqlite3; s=sqlite3.connect('/app/data/adguard.db'); d=sqlite3.connect('/app/data/adguard-backup.db'); s.backup(d); d.close(); s.close()"
+docker compose cp webui:/app/data/adguard-backup.db ./adguard-backup-$(date +%F).db
+```
+
+- 恢复：`docker compose down` 后把备份文件放回数据卷并命名 `adguard.db`（或临时起容器 `docker compose cp ./backup.db webui:/app/data/adguard.db`），再 `docker compose up -d`。
+- 清理过期数据由 bot 后台任务完成（账号池、白名单、AI 缓存）；`/stats` 与 WebUI 只读取现有数据。
+- **重置**：`docker compose down -v` 会删除日志、池、白名单与设置，请先备份。
+
+---
+
+## 判定与成本说明
+
+- 正常闲聊在本地被拦掉，不调用模型。默认 `threshold=0.75`，预过滤默认 `suspicious=risk>=2`。
+- 观察期内消息更严格：除安全寒暄外一律送模型，并在原因中标注“新成员观察期严查”；转发与频道身份消息强制送审。频道身份消息按 `sender_chat` 识别（Telegram 同时附带的 `Channel_Bot` 伪发送者不会导致被当作 bot 跳过）。
+- 新成员消息数只统计新消息，编辑不会重复计数。同一消息的原始发送与编辑并发到达时，只有先取得 600 秒消息认领的处理者会继续，处理结束后释放认领，避免重复处罚。
+- 模型返回非法 JSON/缺字段/网络失败时不会删消息；会记录警告并增加 `ai_failures` 指标（WebUI 概览可见），可在日志中排查。
+- 相同归一化文本（含模型、strict、反馈样本指纹）在 TTL 内复用缓存；图片按 `file_unique_id`/内容摘要、文案、strict 与反馈指纹缓存。TTL 在 WebUI 设置。
+- `AI_ENABLED=false` 时不调用文本/视觉模型；账号池命中仍按本地规则处置。
+- 文本模型与视觉模型可分开配置；视觉模型必须支持 OpenAI 兼容的 `image_url` 消息。**DeepSeek 文本模型不能识图**，请配置支持视觉的模型（例如其他兼容网关的视觉模型），否则把 `AI_VISION_MODEL` 留空。
+- 每次模型调用都计费，观察期/强制转发与 `IMAGE_SCAN_MODE=all` 会增加调用量；先用小群观察 `model_calls` 与 `ai_failures`。
+
+---
+
+## 上线前验证
+
+本机开发环境已验证：
+
+```bash
+python -m venv .venv
+.venv/Scripts/python -m pip install -r requirements.txt   # Windows；Linux 用 .venv/bin/python
+.venv/Scripts/python -m unittest discover -s tests -v
+```
+
+- 32 个 unittest 全部通过：预过滤/归一化、模型 JSON 解析与缓存（MockTransport）、strikes/账号池/白名单/清理/恢复/日志排序、误杀恢复动作（含并发恢复只重发一次）、WebUI 登录/CSRF/页面筛选/恢复/解封/加白/设置、频道身份 sender_chat 送审、真实 bot 跳过、编辑不重复计数、并发编辑只处罚一次、时区日界、消息认领与过期。
+- `python -m compileall -q app tests` 通过。
+- 本开发环境**没有 Docker**，因此 `docker compose up` 与镜像构建尚未在本地执行；首次在 VPS 上运行请留意 `docker compose logs -f bot` 与 `webui` 日志。
+- **尚未连接真实 Telegram / DeepSeek 做端到端验证。** 建议上线前：
+  1. 建测试群 + 测试 bot，给足管理员权限；先设置 `AI_ENABLED=false` 或保持默认并观察 `/stats`。
+  2. 用测试账号发送：普通闲聊（不应调用模型）、明显广告（应删）、带链接/谐音/零宽字符的广告、转发/频道马甲消息、新成员入群消息。
+  3. 触发一次误杀并在 WebUI 日志页恢复，确认原消息重发、禁言/封禁解除、strikes 与账号池回滚。
+  4. 测试 `/ban`、`/unban`、`/whitelist`、`/stats`、`/restore` 及 WebUI 设置保存后的生效情况。
+  5. 配置视觉模型后，发送二维码广告图并检查图片/头像/入群简介链路；无视觉模型时确认图片消息不会误删、也不报错。
+  6. 配置 HTTPS 反代并设 `WEBUI_COOKIE_SECURE=true`，确认只能通过 HTTPS 登录；验证备份恢复。
+
+### 已知限制
+
+- **图片与简介检查依赖视觉模型/入群申请**：没有视觉模型时仅跳过图片识别（文本仍工作）；简介 `bio` 只在 Telegram 的 Join Request 事件中可见，普通入群（未开入群申请）看不到简介，只做账号池检查；头像检查在入群申请路径中进行。
+- 账号池按 user ID 匹配；频道马甲在日志中记录 sender_chat 信息并封禁频道，但池以用户/频道数字 ID 为主。
+- 处置失败（如 bot 缺管理员权限）会记录在日志字段与 WebUI 中，不会自动重试删除；请确保权限充足并查看 `delete_ok` / `punishment_ok` / `error`。
+- 模型判定存在误报漏报；上线初期建议阈值偏保守并结合恢复功能。自动审核不替代人工管理。
+- SQLite WAL 适合单 bot 实例 + 低并发 WebUI。同一消息的并发原始/编辑更新由进程内 SQLite 认领表去重（600 秒 TTL），但**不要**为 bot 启动多个副本（Telegram polling 会重复处理更新）。
+- 时间过滤使用 UTC 存储字符串；WebUI 展示按 `TIMEZONE` 转换；日志页的按日期筛选基于 UTC 日期；概览的趋势与分类占比按 `TIMEZONE` 的本地日界计算。
+- WebUI 未内置密码找回、多用户/RBAC；登录限速是单进程内存级（重启清空），公网部署请叠加 Nginx 限速、fail2ban 或来源 IP 白名单。
+
+---
+
+## 目录结构
+
+```text
+telegram-adguard/
+├─ app/
+│  ├─ __init__.py
+│  ├─ bot.py               # Telegram handlers、管理命令、后台清理
+│  ├─ prefilter.py         # 本地风险打分
+│  ├─ normalize.py         # 全角/零宽/同形字/谐音归一化
+│  ├─ ai.py                # OpenAI 兼容文本/视觉调用、解析、缓存
+│  ├─ repository.py        # SQLite 数据访问
+│  ├─ admin_actions.py     # 误杀恢复、解封/加白的联动操作
+│  ├─ config.py            # 环境变量与校验
+│  ├─ settings_schema.py   # WebUI 设置项定义
+│  ├─ telegram_api.py      # 直接 Bot API 调用（重发消息、解除处罚）
+│  ├─ webui.py             # FastAPI 应用与路由
+│  ├─ schema.sql           # 数据库结构
+│  ├─ templates/           # Jinja2 页面
+│  └─ static/              # CSS / JS / 本地 Chart.js
+├─ deploy/nginx-adguard.conf.example
+├─ tests/test_core.py
+├─ tests/test_webui.py
+├─ Dockerfile
+├─ docker-compose.yml
+├─ requirements.txt
+├─ .env.example
+└─ README.md
+```
+
+## 许可与安全
+
+本项目按现状提供，无任何明示或暗示担保。请自行评估数据合规、Telegram 平台规则与模型服务条款；不要把 API key、bot token 或 WebUI 密码写进代码、日志或 issue。发现安全问题时请私下联系维护者。

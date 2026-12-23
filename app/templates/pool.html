@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+{% from "_macros.html" import pager %}
+{% block title %}广告账号池{% endblock %}
+{% block page_title %}广告账号池{% endblock %}
+
+{% block content %}
+<div class="page-stack">
+  <section class="card">
+    <div class="card-body">
+      <form class="filters" method="get" action="/pool" role="search">
+        <div class="field grow">
+          <label for="pool-q">搜索账号池</label>
+          <input id="pool-q" name="q" type="search" value="{{ q }}" placeholder="用户名、昵称、用户 ID 或命中原因">
+        </div>
+        <div class="filter-actions">
+          <button class="btn btn-primary" type="submit">搜索</button>
+          <a class="btn btn-ghost" href="/pool">重置</a>
+        </div>
+      </form>
+      <p class="form-note">广告命中会累计账号池 strikes 与样本，并刷新保留期。新成员入群或发言先查池：命中后按池内 strikes 直接限制。</p>
+    </div>
+  </section>
+
+  {% if pool["items"] %}
+  <div class="pool-list">
+    {% for item in pool["items"] %}
+    <article class="card pool-card">
+      <div class="pool-main">
+        <div class="pool-head">
+          <div class="pool-identity">
+            <h2>{{ item.display_name or (('@' ~ item.username) if item.username else ('账号 ' ~ item.user_id)) }}</h2>
+            <p class="muted small">{% if item.username %}@{{ item.username }} · {% endif %}用户 ID {{ item.user_id }}</p>
+          </div>
+          <div class="badges">
+            <span class="badge badge-danger">strikes {{ item.strikes }}</span>
+            <span class="badge badge-neutral">样本 {{ item.sample_count }}</span>
+            {% if item.expired %}<span class="badge badge-warn">已过期</span>{% endif %}
+          </div>
+        </div>
+
+        <div class="pool-meta">
+          <div><span>最后命中</span><strong>{{ item.last_seen_at|dt_short }}</strong></div>
+          <div><span>池记录过期</span><strong>{{ (item.expires_at|dt_short) if item.expires_at else '—' }}</strong></div>
+          <div><span>最近分类</span><strong>{{ item.last_category|category_label }}</strong></div>
+        </div>
+        <div class="pool-reason"><span>最近原因</span><p>{{ item.last_reason or '—' }}</p></div>
+
+        {% if item.samples %}
+        <details class="log-details">
+          <summary>查看最近 {{ item.samples|length }} 条广告样本</summary>
+          <ul class="sample-list">
+            {% for sample in item.samples %}
+            <li>
+              <span class="muted small nowrap">{{ sample.created_at|dt_short }}</span>
+              <span class="sample-text">{{ sample.text_excerpt or '—' }}</span>
+              {% if sample.is_false_positive %}<span class="badge badge-success">误杀反馈</span>{% endif %}
+            </li>
+            {% endfor %}
+          </ul>
+        </details>
+        {% else %}
+        <p class="muted small">暂无广告样本。</p>
+        {% endif %}
+      </div>
+
+      <div class="pool-actions">
+        <form method="post" action="/pool/{{ item.user_id }}/release" class="release-form" data-confirm="确认对用户 {{ item.user_id }} 执行申诉解封？将解除 bot 已知群里的禁言/封禁、清除 strikes 与账号池记录；加白天数为 0 时不会加白。">
+          <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+          <input type="hidden" name="next" value="{{ pool_next }}">
+          <div class="field">
+            <label for="pool-days-{{ item.user_id }}">加白天数（0 = 不加白）</label>
+            <input id="pool-days-{{ item.user_id }}" name="days" type="number" min="0" max="3650" value="{{ settings.appeal_whitelist_days }}" required>
+          </div>
+          <button type="submit" class="btn btn-primary btn-sm">申诉解封</button>
+        </form>
+        <a class="btn btn-sm btn-block" href="/whitelist?user_id={{ item.user_id }}">仅加入白名单</a>
+        <p class="hint">解封是全局操作，会影响 bot 已知的所有群。白名单只豁免后续消息，不解除已有处罚。</p>
+      </div>
+    </article>
+    {% endfor %}
+  </div>
+  <section class="card">
+    {{ pager(pool, prev_url, next_url, '个账号') }}
+  </section>
+  {% else %}
+  <section class="card">
+    <div class="empty">
+      <strong>{% if q %}没有匹配的账号{% else %}账号池还是空的{% endif %}</strong>
+      <span>{% if q %}换个关键词试试。{% else %}模型确认广告或入群资料命中后，账号会自动进入账号池。{% endif %}</span>
+      {% if q %}<a class="btn btn-sm" href="/pool">清空搜索</a>{% endif %}
+    </div>
+  </section>
+  {% endif %}
+</div>
+{% endblock %}
