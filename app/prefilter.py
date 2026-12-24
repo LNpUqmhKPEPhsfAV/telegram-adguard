@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from typing import Any
 
 from .normalize import compact_text, emoji_stats, normalize_for_match, normalize_text, strip_emoji
 
@@ -63,6 +64,7 @@ class PrefilterResult:
     strong_hits: list[str] = field(default_factory=list)
     weak_hits: list[str] = field(default_factory=list)
     safe_greeting: bool = False
+    custom_hits: list[str] = field(default_factory=list)
 
 
 def _has_obfuscation(raw: str, normalized: str) -> tuple[bool, bool]:
@@ -83,12 +85,48 @@ def _is_safe_greeting(normalized: str) -> bool:
     return text in {re.sub(r"[\s\W_]+", "", item.casefold()) for item in SAFE_GREETINGS}
 
 
+def _custom_rule_hits(
+    raw: str, normalized: str, matter: str, compact: str, rules: list[dict[str, Any]]
+) -> tuple[int, list[str], list[str]]:
+    """Match admin-defined rules against normalized text. Returns (risk, names, labels)."""
+    risk = 0
+    names: list[str] = []
+    labels: list[str] = []
+    for rule in rules:
+        if not rule.get("enabled", 1):
+            continue
+        pattern = str(rule.get("pattern") or "").strip()
+        if not pattern:
+            continue
+        match_type = str(rule.get("match_type") or "keyword")
+        name = str(rule.get("name") or "自定义规则")
+        matched = False
+        if match_type == "regex":
+            try:
+                rx = re.compile(pattern, re.IGNORECASE)
+            except re.error:
+                continue
+            matched = any(rx.search(value) for value in (raw, normalized, matter, compact))
+        else:
+            terms = [normalize_text(part).casefold() for part in pattern.split("|") if part.strip()]
+            folded_matter = normalize_for_match(normalized).casefold()
+            folded_compact = compact.casefold()
+            matched = any(term and (term in folded_matter or term in folded_compact) for term in terms)
+        if matched:
+            weight = max(1, min(int(rule.get("risk") or 1), 10))
+            risk += weight
+            names.append(name)
+            labels.append(f"自定义规则: {name} (+{weight})")
+    return risk, names, labels
+
+
 def evaluate_prefilter(
     raw_text: str | None,
     *,
     strict: bool = False,
     force: bool = False,
     enabled: bool = True,
+    custom_rules: list[dict[str, Any]] | None = None,
 ) -> PrefilterResult:
     """Return whether the message should go to the model. This function never decides to delete."""
     raw = raw_text or ""
@@ -163,17 +201,25 @@ def evaluate_prefilter(
         risk += 1
         reasons.append("汉字间插入分隔符")
 
+    custom_risk, custom_hits, custom_labels = _custom_rule_hits(
+        raw, normalized, matter, compact, custom_rules or []
+    )
+    if custom_risk:
+        risk += custom_risk
+        reasons.extend(custom_labels)
+
     if strict:
         if (
             not force
             and safe_greeting
             and not strong
+            and not custom_risk
             and not URL_RE.search(matter)
             and not PHONE_RE.search(matter)
         ):
             return PrefilterResult(
                 suspicious=False, risk=0, strict=True, reasons=["新成员安全寒暄"],
-                strong_hits=strong, weak_hits=weak, safe_greeting=True,
+                strong_hits=strong, weak_hits=weak, safe_greeting=True, custom_hits=custom_hits,
             )
         risk += 1
         reasons.append("新成员观察期严查")
@@ -182,7 +228,7 @@ def evaluate_prefilter(
             reasons.append("寒暄含推广特征")
         return PrefilterResult(
             suspicious=True, risk=risk, strict=True, reasons=reasons,
-            strong_hits=strong, weak_hits=weak, safe_greeting=safe_greeting,
+            strong_hits=strong, weak_hits=weak, safe_greeting=safe_greeting, custom_hits=custom_hits,
         )
 
     if force:
@@ -190,10 +236,10 @@ def evaluate_prefilter(
         reasons.append("转发或频道马甲")
         return PrefilterResult(
             suspicious=True, risk=risk, strict=False, reasons=reasons,
-            strong_hits=strong, weak_hits=weak, safe_greeting=safe_greeting,
+            strong_hits=strong, weak_hits=weak, safe_greeting=safe_greeting, custom_hits=custom_hits,
         )
 
     return PrefilterResult(
         suspicious=risk >= 2, risk=risk, strict=False, reasons=reasons,
-        strong_hits=strong, weak_hits=weak, safe_greeting=safe_greeting,
+        strong_hits=strong, weak_hits=weak, safe_greeting=safe_greeting, custom_hits=custom_hits,
     )

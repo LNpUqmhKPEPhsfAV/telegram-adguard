@@ -1,0 +1,7 @@
+# Caddy HTTPS reverse proxy for AdGuard WebUI (example).
+# Replace adguard.example.com; set WEBUI_COOKIE_SECURE=true in .env.
+# Keep Compose published WEBUI_BIND_PORT on 127.0.0.1 only.
+adguard.example.com {
+    encode zstd gzip
+    reverse_proxy 127.0.0.1:8080
+}

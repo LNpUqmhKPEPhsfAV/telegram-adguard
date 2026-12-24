@@ -45,6 +45,22 @@ def _env_bool(name: str, default: bool) -> bool:
         raise ValueError(f"环境变量 {name} 必须是 true/false") from exc
 
 
+def _env_ids(name: str) -> tuple[int, ...]:
+    raw = _env(name)
+    if not raw:
+        return ()
+    values: list[int] = []
+    for part in raw.replace("，", ",").split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            values.append(int(part))
+        except ValueError as exc:
+            raise ValueError(f"环境变量 {name} 必须是逗号分隔的 Telegram 数字 ID") from exc
+    return tuple(dict.fromkeys(values))
+
+
 @dataclass(frozen=True)
 class EnvConfig:
     bot_token: str
@@ -68,6 +84,8 @@ class EnvConfig:
     webui_cookie_secure: bool
     webui_host: str
     webui_port: int
+    super_admin_ids: tuple[int, ...]
+    alert_chat_ids: tuple[int, ...]
     defaults: dict[str, Any]
 
     @property
@@ -119,6 +137,8 @@ class EnvConfig:
             webui_cookie_secure=_env_bool("WEBUI_COOKIE_SECURE", False),
             webui_host=_env("WEBUI_HOST", "127.0.0.1"),
             webui_port=_env_int("WEBUI_PORT", 8080),
+            super_admin_ids=_env_ids("SUPER_ADMIN_IDS"),
+            alert_chat_ids=_env_ids("ALERT_CHAT_IDS"),
             defaults=defaults,
         )
 
@@ -127,8 +147,6 @@ class EnvConfig:
             raise ValueError("缺少 BOT_TOKEN")
         if ":" not in self.bot_token:
             raise ValueError("BOT_TOKEN 格式不正确")
-        if not self.ai_api_key:
-            raise ValueError("缺少 AI_API_KEY")
         if not self.ai_base_url.startswith(("http://", "https://")):
             raise ValueError("AI_BASE_URL 必须以 http:// 或 https:// 开头")
         if not self.ai_model:
@@ -143,3 +161,6 @@ class EnvConfig:
             raise ValueError("WEBUI_SECRET_KEY 至少需要 16 个字符")
         if self.webui_session_hours < 1:
             raise ValueError("WEBUI_SESSION_HOURS 必须大于 0")
+
+    def is_super_admin(self, user_id: int | None) -> bool:
+        return user_id is not None and int(user_id) in set(self.super_admin_ids)

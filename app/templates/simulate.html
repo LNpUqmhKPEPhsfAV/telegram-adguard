@@ -1,0 +1,85 @@
+{% extends "base.html" %}
+{% block title %}预过滤模拟{% endblock %}
+{% block page_title %}预过滤模拟{% endblock %}
+
+{% block content %}
+<div class="page-stack">
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>本地预过滤模拟器</h2>
+        <p class="card-sub">输入一条消息，查看本地预过滤的归一化文本、命中规则和风险分。模拟不会调用 AI，也不会写入日志或修改任何数据。</p>
+      </div>
+    </div>
+    <div class="card-body">
+      <form method="post" action="/simulate" class="form-grid">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="field">
+          <label for="sim-chat">应用哪个群的规则</label>
+          <select id="sim-chat" name="chat_id">
+            {% if is_super %}<option value=""{% if not chat_id %} selected{% endif %}>仅全局规则</option>{% endif %}
+            {% for group in scope_groups %}
+            <option value="{{ group.chat_id }}"{% if chat_id == group.chat_id %} selected{% endif %}>{{ group.title or ('群 ' ~ group.chat_id) }}（{{ group.chat_id }}）</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="field field-check">
+          <label class="switch-row" for="sim-strict">
+            <input type="hidden" name="explicit__strict" value="1">
+            <input class="switch-input" id="sim-strict" name="strict" type="checkbox" value="1"{% if strict %} checked{% endif %}>
+            <span class="switch-track" aria-hidden="true"></span>
+            <span class="switch-label">按新成员观察期严格模式判断</span>
+          </label>
+        </div>
+        <div class="field field-wide">
+          <label for="sim-text">待测试消息原文</label>
+          <textarea id="sim-text" name="text" rows="6" maxlength="10000" placeholder="粘贴一条群消息，试试全角、零宽字符或谐音变体…" required>{{ text }}</textarea>
+        </div>
+        <div class="field field-wide">
+          <button class="btn btn-primary" type="submit">运行本地预过滤</button>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  {% if submitted %}
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>模拟结果</h2>
+        <p class="card-sub">预过滤“可疑”才会把消息送去 AI 模型复核；否则本地直接放行。</p>
+      </div>
+      {% if not result %}
+      <span class="badge badge-neutral">请输入非空消息</span>
+      {% elif result.suspicious %}
+      <span class="badge badge-warning">可疑 · 将送 AI</span>
+      {% else %}
+      <span class="badge badge-success">未命中 · 本地放行</span>
+      {% endif %}
+    </div>
+    <div class="card-body">
+      {% if result %}
+      <div class="stat-row">
+        <div class="mini-stat"><span>风险分</span><strong>{{ result.risk }}</strong></div>
+        <div class="mini-stat"><span>模式</span><strong>{{ '新成员严格' if result.strict else '普通' }}</strong></div>
+        <div class="mini-stat"><span>送 AI 复核</span><strong>{{ '是' if result.suspicious else '否' }}</strong></div>
+      </div>
+      <dl class="meta-grid">
+        <div><dt>命中原因</dt><dd>{% if result.reasons %}<ul class="plain-list">{% for reason in result.reasons %}<li>{{ reason }}</li>{% endfor %}</ul>{% else %}<span class="muted">无</span>{% endif %}</dd></div>
+        <div><dt>强关键词</dt><dd>{% if result.strong_hits %}{{ result.strong_hits|join('、') }}{% else %}<span class="muted">无</span>{% endif %}</dd></div>
+        <div><dt>弱关键词</dt><dd>{% if result.weak_hits %}{{ result.weak_hits|join('、') }}{% else %}<span class="muted">无</span>{% endif %}</dd></div>
+        <div><dt>自定义规则命中</dt><dd>{% if result.custom_hits %}{{ result.custom_hits|join('、') }}{% else %}<span class="muted">无</span>{% endif %}</dd></div>
+        <div><dt>安全问候豁免</dt><dd>{{ '是' if result.safe_greeting else '否' }}</dd></div>
+      </dl>
+      {% if normalized %}
+      <div class="field">
+        <label>归一化后的文本</label>
+        <pre class="code-block">{{ normalized }}</pre>
+      </div>
+      {% endif %}
+      {% endif %}
+    </div>
+  </section>
+  {% endif %}
+</div>
+{% endblock %}

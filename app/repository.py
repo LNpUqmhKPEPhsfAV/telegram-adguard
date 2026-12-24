@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import os
+import re
 import secrets
 import sqlite3
+import tempfile
 from contextlib import contextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -29,7 +33,7 @@ LOG_UPDATE_COLUMNS = set(LOG_COLUMNS) - {"created_at", "chat_id", "message_id", 
 METRIC_FIELDS = (
     "total_messages", "prefilter_skipped", "model_calls", "cache_hits",
     "ai_failures", "ads_detected", "deleted", "muted", "banned",
-    "pool_restricted", "restored",
+    "pool_restricted", "restored", "alerts_sent",
 )
 CLAIM_TTL_SECONDS = 600
 
@@ -74,6 +78,19 @@ class Database:
         with self._transaction() as conn:
             conn.execute("PRAGMA journal_mode=WAL")
             conn.executescript(schema)
+            metric_columns = {row["name"] for row in conn.execute("PRAGMA table_info(metrics_daily)")}
+            if "alerts_sent" not in metric_columns:
+                # Existing volumes predate the alert counter; keep their metrics.
+                conn.execute(
+                    "ALTER TABLE metrics_daily ADD COLUMN alerts_sent INTEGER NOT NULL DEFAULT 0"
+                )
+            ticket_columns = {row["name"] for row in conn.execute("PRAGMA table_info(tickets)")}
+            for column, definition in (
+                ("auto_ai_review", "INTEGER NOT NULL DEFAULT 1"),
+                ("notified_at", "TEXT"),
+            ):
+                if column not in ticket_columns:
+                    conn.execute(f"ALTER TABLE tickets ADD COLUMN {column} {definition}")
             conn.execute("PRAGMA user_version=1")
             now = to_iso(utcnow())
             for key, spec in SETTING_BY_KEY.items():
@@ -88,31 +105,79 @@ class Database:
             )
 
     # ------------------------------------------------------------------ settings
-    def get_settings(self, conn: sqlite3.Connection | None = None) -> dict[str, Any]:
-        if conn is not None:
-            rows = conn.execute("SELECT key, value FROM settings").fetchall()
-        else:
-            with self._reader() as reader:
-                rows = reader.execute("SELECT key, value FROM settings").fetchall()
-        return merge_stored_settings(self.defaults, {row["key"]: row["value"] for row in rows})
+    def get_settings(
+        self, conn: sqlite3.Connection | None = None, *, chat_id: int | None = None
+    ) -> dict[str, Any]:
+        """Return global settings, optionally merged with one group's overrides."""
+        def read(c: sqlite3.Connection) -> dict[str, Any]:
+            rows = c.execute("SELECT key, value FROM settings").fetchall()
+            current = merge_stored_settings(self.defaults, {row["key"]: row["value"] for row in rows})
+            if chat_id is not None:
+                grows = c.execute(
+                    "SELECT key, value FROM group_settings WHERE chat_id=?", (chat_id,)
+                ).fetchall()
+                current = merge_stored_settings(current, {row["key"]: row["value"] for row in grows})
+            return current
 
-    def update_settings(self, patch: dict[str, Any], actor: str) -> dict[str, Any]:
+        if conn is not None:
+            return read(conn)
+        with self._reader() as reader:
+            return read(reader)
+
+    def get_group_overrides(self, chat_id: int) -> dict[str, Any]:
+        with self._reader() as conn:
+            rows = conn.execute(
+                "SELECT key, value FROM group_settings WHERE chat_id=?", (chat_id,)
+            ).fetchall()
+        result: dict[str, Any] = {}
+        for row in rows:
+            spec = SETTING_BY_KEY.get(row["key"])
+            if spec is not None:
+                result[row["key"]] = spec.from_db(row["value"])
+        return result
+
+    def update_settings(
+        self, patch: dict[str, Any], actor: str, *, chat_id: int | None = None
+    ) -> dict[str, Any]:
         with self._transaction() as conn:
-            current = self.get_settings(conn)
+            current = self.get_settings(conn, chat_id=chat_id)
             merged = validate_settings_patch(patch, current)
             now = to_iso(utcnow())
             for key, value in patch.items():
                 validated = merged[key]
-                conn.execute(
-                    "INSERT INTO settings(key, value, updated_at, updated_by) VALUES(?, ?, ?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at, updated_by=excluded.updated_by",
-                    (key, json.dumps(validated), now, actor),
-                )
+                if chat_id is None:
+                    conn.execute(
+                        "INSERT INTO settings(key, value, updated_at, updated_by) VALUES(?, ?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at, updated_by=excluded.updated_by",
+                        (key, json.dumps(validated), now, actor),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO group_settings(chat_id, key, value, updated_at, updated_by) VALUES(?, ?, ?, ?, ?) "
+                        "ON CONFLICT(chat_id, key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at, updated_by=excluded.updated_by",
+                        (chat_id, key, json.dumps(validated), now, actor),
+                    )
             conn.execute(
                 "INSERT INTO audit_log(created_at, actor, action, target, details) VALUES(?, ?, ?, ?, ?)",
-                (now, actor, "settings.update", ",".join(sorted(patch)), json.dumps({k: merged[k] for k in patch}, ensure_ascii=False)),
+                (
+                    now, actor,
+                    "settings.update" if chat_id is None else "group_settings.update",
+                    "global" if chat_id is None else str(chat_id),
+                    json.dumps({k: merged[k] for k in patch}, ensure_ascii=False),
+                ),
             )
             return merged
+
+    def reset_group_settings(self, chat_id: int, actor: str) -> int:
+        with self._transaction() as conn:
+            removed = conn.execute(
+                "DELETE FROM group_settings WHERE chat_id=?", (chat_id,)
+            ).rowcount
+            conn.execute(
+                "INSERT INTO audit_log(created_at, actor, action, target, details) VALUES(?, ?, ?, ?, ?)",
+                (to_iso(utcnow()), actor, "group_settings.reset", str(chat_id), f"removed={removed}"),
+            )
+        return removed
 
     def add_audit(self, actor: str, action: str, target: str | None = None, details: str = "") -> None:
         with self._transaction() as conn:
@@ -136,9 +201,15 @@ class Database:
             (chat_id, title, username, now, now),
         )
 
-    def list_groups(self) -> list[dict[str, Any]]:
+    def list_groups(self, *, chat_ids: list[int] | set[int] | None = None) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM groups"
+        params: list[Any] = []
+        if chat_ids is not None:
+            clause, params = _id_filter("chat_id", chat_ids)
+            sql += f" WHERE {clause}"
+        sql += " ORDER BY updated_at DESC"
         with self._reader() as conn:
-            rows = conn.execute("SELECT * FROM groups ORDER BY updated_at DESC").fetchall()
+            rows = conn.execute(sql, params).fetchall()
         return [dict(row) for row in rows]
 
     def register_group(
@@ -229,6 +300,11 @@ class Database:
             ).fetchone()
         return row is not None
 
+    def get_whitelist(self, whitelist_id: int) -> dict[str, Any] | None:
+        with self._reader() as conn:
+            row = conn.execute("SELECT * FROM whitelist WHERE id=?", (whitelist_id,)).fetchone()
+        return dict(row) if row else None
+
     def add_whitelist(
         self,
         *,
@@ -281,13 +357,20 @@ class Database:
             )
         return True
 
-    def list_whitelist(self, page: int = 1, page_size: int = 25, search: str = "") -> dict[str, Any]:
-        where = ""
+    def list_whitelist(
+        self, page: int = 1, page_size: int = 25, search: str = "", *, chat_ids: list[int] | set[int] | None = None
+    ) -> dict[str, Any]:
+        clauses: list[str] = []
         params: list[Any] = []
         if search.strip():
             like = f"%{search.strip()}%"
-            where = "WHERE username LIKE ? OR reason LIKE ? OR CAST(user_id AS TEXT) LIKE ?"
+            clauses.append("(username LIKE ? OR reason LIKE ? OR CAST(user_id AS TEXT) LIKE ?)")
             params = [like, like, like]
+        if chat_ids is not None:
+            clause, id_params = _id_filter("chat_id", chat_ids)
+            clauses.append(clause)
+            params += id_params
+        where = "WHERE " + " AND ".join(clauses) if clauses else ""
         page_size = min(max(page_size, 1), 100)
         with self._reader() as conn:
             total = conn.execute(f"SELECT COUNT(*) FROM whitelist {where}", params).fetchone()[0]
@@ -553,6 +636,15 @@ class Database:
                 "DELETE FROM whitelist WHERE expires_at IS NOT NULL AND expires_at <= ?", (stamp,)
             ).rowcount
             cache = conn.execute("DELETE FROM ai_cache WHERE expires_at <= ?", (stamp,)).rowcount
+            conn.execute(
+                "DELETE FROM webui_login_codes WHERE expires_at <= ? "
+                "OR (used_at IS NOT NULL AND used_at <= ?)",
+                (stamp, to_iso(now - timedelta(days=1))),
+            )
+            conn.execute(
+                "DELETE FROM group_admins WHERE expires_at IS NOT NULL AND expires_at <= ?",
+                (stamp,),
+            )
             result = {"pool": pool, "whitelist": whitelist, "cache": cache}
             if any(result.values()):
                 conn.execute(
@@ -625,6 +717,7 @@ class Database:
         category: str = "",
         source: str = "",
         chat_id: int | None = None,
+        chat_ids: list[int] | set[int] | None = None,
         restored: str = "",
         date: str = "",
     ) -> dict[str, Any]:
@@ -646,6 +739,10 @@ class Database:
         if chat_id is not None:
             clauses.append("chat_id=?")
             params.append(chat_id)
+        if chat_ids is not None:
+            clause, id_params = _id_filter("chat_id", chat_ids)
+            clauses.append(clause)
+            params += id_params
         if restored == "yes":
             clauses.append("restored_at IS NOT NULL")
         elif restored == "no":
@@ -842,7 +939,8 @@ class Database:
                 f"COALESCE(SUM(muted),0) AS muted, "
                 f"COALESCE(SUM(banned),0) AS banned, "
                 f"COALESCE(SUM(pool_restricted),0) AS pool_restricted, "
-                f"COALESCE(SUM(restored),0) AS restored FROM metrics_daily WHERE {where}",
+                f"COALESCE(SUM(restored),0) AS restored, "
+                f"COALESCE(SUM(alerts_sent),0) AS alerts_sent FROM metrics_daily WHERE {where}",
                 params,
             ).fetchone()
             today_stats = {key: int(row[key]) for key in row.keys()}
@@ -873,6 +971,698 @@ class Database:
             "trend": trend,
             "categories": [dict(cat) for cat in category_rows],
         }
+
+    # ------------------------------------------------------------- delegated admins
+    def upsert_group_admin(
+        self,
+        *,
+        chat_id: int,
+        user_id: int,
+        username: str | None,
+        display_name: str | None,
+        permissions: list[str] | tuple[str, ...],
+        created_by: str,
+        role: str = "manager",
+        expires_at: datetime | None = None,
+        now: datetime | None = None,
+    ) -> int:
+        now = now or utcnow()
+        stamp = to_iso(now)
+        perms_json = json.dumps(sorted(set(str(p) for p in permissions)), ensure_ascii=False)
+        expires = to_iso(expires_at) if expires_at else None
+        with self._transaction() as conn:
+            conn.execute(
+                "INSERT INTO group_admins(chat_id, user_id, username, display_name, role, permissions, "
+                "active, created_by, created_at, updated_at, expires_at) VALUES(?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?) "
+                "ON CONFLICT(chat_id, user_id) DO UPDATE SET username=excluded.username, "
+                "display_name=excluded.display_name, role=excluded.role, permissions=excluded.permissions, "
+                "active=1, updated_at=excluded.updated_at, expires_at=excluded.expires_at",
+                (chat_id, user_id, username, display_name, role, perms_json, created_by, stamp, stamp, expires),
+            )
+            conn.execute(
+                "INSERT INTO audit_log(created_at, actor, action, target, details) VALUES(?, ?, ?, ?, ?)",
+                (stamp, created_by, "group_admin.grant", f"{chat_id}:{user_id}", ",".join(permissions)),
+            )
+            row = conn.execute(
+                "SELECT id FROM group_admins WHERE chat_id=? AND user_id=?", (chat_id, user_id)
+            ).fetchone()
+            return int(row["id"])
+
+    def get_group_admin(self, chat_id: int, user_id: int, now: datetime | None = None) -> dict[str, Any] | None:
+        now = now or utcnow()
+        with self._reader() as conn:
+            row = conn.execute(
+                "SELECT * FROM group_admins WHERE chat_id=? AND user_id=? AND active=1 "
+                "AND (expires_at IS NULL OR expires_at > ?)",
+                (chat_id, user_id, to_iso(now)),
+            ).fetchone()
+        return dict(row) if row else None
+
+    def list_group_admins(
+        self, *, chat_id: int | None = None, user_id: int | None = None, include_inactive: bool = False
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if chat_id is not None:
+            clauses.append("chat_id=?")
+            params.append(chat_id)
+        if user_id is not None:
+            clauses.append("user_id=?")
+            params.append(user_id)
+        if not include_inactive:
+            clauses.append("active=1")
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self._reader() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM group_admins{where} ORDER BY (expires_at IS NOT NULL), expires_at, id DESC",
+                params,
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_delegated_admin_for_user(self, user_id: int, now: datetime | None = None) -> list[dict[str, Any]]:
+        now = now or utcnow()
+        with self._reader() as conn:
+            rows = conn.execute(
+                "SELECT * FROM group_admins WHERE user_id=? AND active=1 "
+                "AND (expires_at IS NULL OR expires_at > ?) ORDER BY chat_id",
+                (user_id, to_iso(now)),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def delete_group_admin(self, chat_id: int, user_id: int, actor: str) -> bool:
+        with self._transaction() as conn:
+            cur = conn.execute("DELETE FROM group_admins WHERE chat_id=? AND user_id=?", (chat_id, user_id))
+            if cur.rowcount:
+                conn.execute(
+                    "INSERT INTO audit_log(created_at, actor, action, target, details) VALUES(?, ?, ?, ?, ?)",
+                    (to_iso(utcnow()), actor, "group_admin.revoke", f"{chat_id}:{user_id}", ""),
+                )
+            return bool(cur.rowcount)
+
+    # ------------------------------------------------------------ WebUI login codes
+    def create_login_code(
+        self,
+        *,
+        user_id: int,
+        username: str | None,
+        display_name: str | None,
+        now: datetime | None = None,
+        ttl_seconds: int = 300,
+    ) -> str:
+        """Create a one-time 8-char code for a verified Telegram user. Returns the plaintext code."""
+        now = now or utcnow()
+        stamp = to_iso(now)
+        alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+        code = "".join(secrets.choice(alphabet) for _ in range(8))
+        code_hash = hashlib.sha256(code.encode("utf-8")).hexdigest()
+        with self._transaction() as conn:
+            conn.execute(
+                "DELETE FROM webui_login_codes WHERE user_id=? AND used_at IS NULL", (user_id,)
+            )
+            conn.execute(
+                "INSERT INTO webui_login_codes(code_hash, user_id, username, display_name, created_at, expires_at) "
+                "VALUES(?, ?, ?, ?, ?, ?)",
+                (code_hash, user_id, username, display_name, stamp, to_iso(now + timedelta(seconds=ttl_seconds))),
+            )
+            conn.execute(
+                "INSERT INTO audit_log(created_at, actor, action, target, details) VALUES(?, ?, ?, ?, ?)",
+                (stamp, f"telegram:{user_id}", "webui.login_code", str(user_id), "issued"),
+            )
+        return code
+
+    def consume_login_code(self, code: str, now: datetime | None = None) -> dict[str, Any] | None:
+        now = now or utcnow()
+        normalized = "".join(str(code or "").split()).upper()
+        if not normalized:
+            return None
+        code_hash = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+        stamp = to_iso(now)
+        with self._transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM webui_login_codes WHERE code_hash=? AND used_at IS NULL AND expires_at > ?",
+                (code_hash, stamp),
+            ).fetchone()
+            if not row:
+                return None
+            conn.execute("UPDATE webui_login_codes SET used_at=? WHERE id=?", (stamp, row["id"]))
+            conn.execute(
+                "INSERT INTO audit_log(created_at, actor, action, target, details) VALUES(?, ?, ?, ?, ?)",
+                (stamp, f"telegram:{row['user_id']}", "webui.login_code", str(row["user_id"]), "consumed"),
+            )
+        return dict(row)
+
+    # ------------------------------------------------------------------ AI providers
+    def add_ai_provider(
+        self,
+        *,
+        name: str,
+        base_url: str,
+        api_key_enc: str,
+        key_hint: str = "",
+        timeout_seconds: float = 30.0,
+        note: str = "",
+        created_by: str = "",
+        enabled: bool = True,
+        now: datetime | None = None,
+    ) -> int:
+        now = now or utcnow()
+        stamp = to_iso(now)
+        with self._transaction() as conn:
+            cur = conn.execute(
+                "INSERT INTO ai_providers(name, base_url, api_key_enc, key_hint, enabled, timeout_seconds, "
+                "note, created_by, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (name.strip(), base_url.strip().rstrip("/"), api_key_enc, key_hint, int(enabled),
+                 float(timeout_seconds), note[:500], created_by, stamp, stamp),
+            )
+            conn.execute(
+                "INSERT INTO audit_log(created_at, actor, action, target, details) VALUES(?, ?, ?, ?, ?)",
+                (stamp, created_by or "system", "ai_provider.add", str(cur.lastrowid), name[:120]),
+            )
+            return int(cur.lastrowid)
+
+    def update_ai_provider(self, provider_id: int, *, actor: str = "system", **fields: Any) -> bool:
+        allowed = {"name", "base_url", "api_key_enc", "key_hint", "enabled", "timeout_seconds", "note"}
+        changes = {key: value for key, value in fields.items() if key in allowed and value is not None}
+        if not changes:
+            return False
+        if "base_url" in changes:
+            changes["base_url"] = str(changes["base_url"]).strip().rstrip("/")
+        if "enabled" in changes:
+            changes["enabled"] = int(bool(changes["enabled"]))
+        assignments = ", ".join(f"{key}=?" for key in changes)
+        with self._transaction() as conn:
+            cur = conn.execute(
+                f"UPDATE ai_providers SET {assignments}, updated_at=? WHERE id=?",
+                [*changes.values(), to_iso(utcnow()), provider_id],
+            )
+            if cur.rowcount:
+                conn.execute(
+                    "INSERT INTO audit_log(created_at, actor, action, target, details) VALUES(?, ?, ?, ?, ?)",
+                    (to_iso(utcnow()), actor, "ai_provider.update", str(provider_id), ",".join(sorted(changes))),
+                )
+            return bool(cur.rowcount)
+
+    def delete_ai_provider(self, provider_id: int, actor: str = "system") -> bool:
+        with self._transaction() as conn:
+            cur = conn.execute("DELETE FROM ai_providers WHERE id=?", (provider_id,))
+            if cur.rowcount:
+                conn.execute(
+                    "INSERT INTO audit_log(created_at, actor, action, target, details) VALUES(?, ?, ?, ?, ?)",
+                    (to_iso(utcnow()), actor, "ai_provider.delete", str(provider_id), ""),
+                )
+            return bool(cur.rowcount)
+
+    def get_ai_provider(self, provider_id: int) -> dict[str, Any] | None:
+        with self._reader() as conn:
+            row = conn.execute("SELECT * FROM ai_providers WHERE id=?", (provider_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_ai_providers(self) -> list[dict[str, Any]]:
+        with self._reader() as conn:
+            rows = conn.execute("SELECT * FROM ai_providers ORDER BY id").fetchall()
+        return [dict(row) for row in rows]
+
+    def add_ai_route(
+        self,
+        *,
+        provider_id: int,
+        kind: str,
+        model: str,
+        label: str = "",
+        priority: int = 100,
+        enabled: bool = True,
+        actor: str = "system",
+    ) -> int:
+        if kind not in {"text", "vision"}:
+            raise ValueError("路由类型必须是 text 或 vision")
+        if not model.strip():
+            raise ValueError("模型名不能为空")
+        now = to_iso(utcnow())
+        with self._transaction() as conn:
+            cur = conn.execute(
+                "INSERT INTO ai_routes(provider_id, label, kind, model, enabled, priority, created_at, updated_at) "
+                "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
+                (provider_id, label[:120], kind, model.strip(), int(bool(enabled)), int(priority), now, now),
+            )
+            conn.execute(
+                "INSERT INTO audit_log(created_at, actor, action, target, details) VALUES(?, ?, ?, ?, ?)",
+                (now, actor, "ai_route.add", str(cur.lastrowid), f"{kind}:{model.strip()}"[:200]),
+            )
+            return int(cur.lastrowid)
+
+    def update_ai_route(self, route_id: int, *, actor: str = "system", **fields: Any) -> bool:
+        allowed = {"label", "kind", "model", "enabled", "priority"}
+        changes = {key: value for key, value in fields.items() if key in allowed and value is not None}
+        if not changes:
+            return False
+        if "kind" in changes and changes["kind"] not in {"text", "vision"}:
+            raise ValueError("路由类型必须是 text 或 vision")
+        if "enabled" in changes:
+            changes["enabled"] = int(bool(changes["enabled"]))
+        assignments = ", ".join(f"{key}=?" for key in changes)
+        with self._transaction() as conn:
+            cur = conn.execute(
+                f"UPDATE ai_routes SET {assignments}, updated_at=? WHERE id=?",
+                [*changes.values(), to_iso(utcnow()), route_id],
+            )
+            if cur.rowcount:
+                conn.execute(
+                    "INSERT INTO audit_log(created_at, actor, action, target, details) VALUES(?, ?, ?, ?, ?)",
+                    (to_iso(utcnow()), actor, "ai_route.update", str(route_id), ",".join(sorted(changes))),
+                )
+            return bool(cur.rowcount)
+
+    def delete_ai_route(self, route_id: int, actor: str = "system") -> bool:
+        with self._transaction() as conn:
+            cur = conn.execute("DELETE FROM ai_routes WHERE id=?", (route_id,))
+            if cur.rowcount:
+                conn.execute(
+                    "INSERT INTO audit_log(created_at, actor, action, target, details) VALUES(?, ?, ?, ?, ?)",
+                    (to_iso(utcnow()), actor, "ai_route.delete", str(route_id), ""),
+                )
+            return bool(cur.rowcount)
+
+    def list_ai_routes(self, *, kind: str | None = None, enabled_only: bool = False) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if kind is not None:
+            clauses.append("r.kind=?")
+            params.append(kind)
+        if enabled_only:
+            clauses.append("r.enabled=1")
+            clauses.append("p.enabled=1")
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self._reader() as conn:
+            rows = conn.execute(
+                "SELECT r.*, p.name AS provider_name, p.base_url, p.api_key_enc, p.key_hint, "
+                "p.timeout_seconds, p.enabled AS provider_enabled, p.note AS provider_note "
+                f"FROM ai_routes r JOIN ai_providers p ON p.id=r.provider_id{where} "
+                "ORDER BY r.priority, r.id",
+                params,
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_ai_route(self, route_id: int) -> dict[str, Any] | None:
+        with self._reader() as conn:
+            row = conn.execute(
+                "SELECT r.*, p.name AS provider_name, p.base_url, p.api_key_enc, p.key_hint, "
+                "p.timeout_seconds, p.enabled AS provider_enabled FROM ai_routes r "
+                "JOIN ai_providers p ON p.id=r.provider_id WHERE r.id=?",
+                (route_id,),
+            ).fetchone()
+        return dict(row) if row else None
+
+    # ---------------------------------------------------------------- custom rules
+    def add_custom_rule(
+        self,
+        *,
+        chat_id: int | None,
+        name: str,
+        pattern: str,
+        match_type: str = "keyword",
+        risk: int = 2,
+        enabled: bool = True,
+        created_by: str = "system",
+        now: datetime | None = None,
+    ) -> int:
+        if match_type not in {"keyword", "regex"}:
+            raise ValueError("匹配类型必须是 keyword 或 regex")
+        pattern = pattern.strip()
+        if not pattern:
+            raise ValueError("规则内容不能为空")
+        if match_type == "regex":
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                raise ValueError(f"正则表达式无效: {exc}") from exc
+        risk = max(1, min(int(risk), 10))
+        stamp = to_iso(now or utcnow())
+        with self._transaction() as conn:
+            cur = conn.execute(
+                "INSERT INTO custom_rules(chat_id, name, pattern, match_type, risk, enabled, created_by, "
+                "created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (chat_id, name.strip()[:100] or "未命名规则", pattern, match_type, risk, int(bool(enabled)),
+                 created_by, stamp, stamp),
+            )
+            conn.execute(
+                "INSERT INTO audit_log(created_at, actor, action, target, details) VALUES(?, ?, ?, ?, ?)",
+                (stamp, created_by, "custom_rule.add", str(cur.lastrowid), f"{match_type}:{pattern}"[:300]),
+            )
+            return int(cur.lastrowid)
+
+    def update_custom_rule(self, rule_id: int, *, actor: str = "system", **fields: Any) -> bool:
+        allowed = {"name", "pattern", "match_type", "risk", "enabled", "chat_id"}
+        changes = {key: value for key, value in fields.items() if key in allowed}
+        if not changes:
+            return False
+        if bool(changes.get("enabled")) and not changes.get("pattern") and not changes.get("match_type"):
+            existing = self.get_custom_rule(rule_id)
+            if existing and existing["match_type"] == "regex":
+                try:
+                    re.compile(existing["pattern"])
+                except re.error as exc:
+                    raise ValueError(f"正则表达式无效: {exc}") from exc
+        if "match_type" in changes and changes["match_type"] not in {"keyword", "regex"}:
+            raise ValueError("匹配类型必须是 keyword 或 regex")
+        if "pattern" in changes:
+            changes["pattern"] = str(changes["pattern"]).strip()
+            if not changes["pattern"]:
+                raise ValueError("规则内容不能为空")
+        if changes.get("match_type") == "regex":
+            pattern = changes.get("pattern", self.get_custom_rule(rule_id)["pattern"])
+            try:
+                re.compile(pattern)
+            except re.error as exc:
+                raise ValueError(f"正则表达式无效: {exc}") from exc
+        if "risk" in changes:
+            changes["risk"] = max(1, min(int(changes["risk"]), 10))
+        if "enabled" in changes:
+            changes["enabled"] = int(bool(changes["enabled"]))
+        assignments = ", ".join(f"{key}=?" for key in changes)
+        with self._transaction() as conn:
+            cur = conn.execute(
+                f"UPDATE custom_rules SET {assignments}, updated_at=? WHERE id=?",
+                [*changes.values(), to_iso(utcnow()), rule_id],
+            )
+            if cur.rowcount:
+                conn.execute(
+                    "INSERT INTO audit_log(created_at, actor, action, target, details) VALUES(?, ?, ?, ?, ?)",
+                    (to_iso(utcnow()), actor, "custom_rule.update", str(rule_id), ",".join(sorted(changes))),
+                )
+            return bool(cur.rowcount)
+
+    def delete_custom_rule(self, rule_id: int, actor: str = "system") -> bool:
+        with self._transaction() as conn:
+            cur = conn.execute("DELETE FROM custom_rules WHERE id=?", (rule_id,))
+            if cur.rowcount:
+                conn.execute(
+                    "INSERT INTO audit_log(created_at, actor, action, target, details) VALUES(?, ?, ?, ?, ?)",
+                    (to_iso(utcnow()), actor, "custom_rule.delete", str(rule_id), ""),
+                )
+            return bool(cur.rowcount)
+
+    def get_custom_rule(self, rule_id: int) -> dict[str, Any] | None:
+        with self._reader() as conn:
+            row = conn.execute("SELECT * FROM custom_rules WHERE id=?", (rule_id,)).fetchone()
+        if not row:
+            return None
+        rule = dict(row)
+        rule["enabled"] = bool(rule["enabled"])
+        return rule
+
+    def list_custom_rules(
+        self, chat_id: int | None = None, *, only_enabled: bool = False
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if chat_id is not None:
+            clauses.append("(chat_id=? OR chat_id IS NULL)")
+            params.append(chat_id)
+        elif chat_id is None and only_enabled:
+            clauses.append("(chat_id IS NULL OR chat_id IN (SELECT chat_id FROM groups))")
+        if only_enabled:
+            clauses.append("enabled=1")
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self._reader() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM custom_rules{where} ORDER BY (chat_id IS NULL), id DESC", params
+            ).fetchall()
+        return [{**rule, "enabled": bool(rule["enabled"])} for rule in (dict(row) for row in rows)]
+
+    # --------------------------------------------------------------------- tickets
+    def create_ticket(
+        self,
+        *,
+        user_id: int,
+        username: str | None,
+        display_name: str | None,
+        chat_id: int | None,
+        subject: str,
+        body: str,
+        category: str = "other",
+        source: str = "web",
+        related_log_id: int | None = None,
+        auto_ai_review: bool = True,
+        now: datetime | None = None,
+    ) -> int:
+        now = now or utcnow()
+        stamp = to_iso(now)
+        with self._transaction() as conn:
+            cur = conn.execute(
+                "INSERT INTO tickets(created_at, updated_at, chat_id, user_id, username, display_name, "
+                "subject, body, category, source, related_log_id, auto_ai_review) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (stamp, stamp, chat_id, user_id, username, display_name, subject.strip()[:200],
+                 body.strip()[:5000], category, source, related_log_id, int(auto_ai_review)),
+            )
+            conn.execute(
+                "INSERT INTO audit_log(created_at, actor, action, target, details) VALUES(?, ?, ?, ?, ?)",
+                (stamp, f"telegram:{user_id}", "ticket.create", str(cur.lastrowid), category),
+            )
+            return int(cur.lastrowid)
+
+    def get_ticket(self, ticket_id: int) -> dict[str, Any] | None:
+        with self._reader() as conn:
+            row = conn.execute("SELECT * FROM tickets WHERE id=?", (ticket_id,)).fetchone()
+        return dict(row) if row else None
+
+    def list_tickets(
+        self,
+        *,
+        page: int = 1,
+        page_size: int = 25,
+        search: str = "",
+        status: str = "",
+        category: str = "",
+        quality: str = "",
+        user_id: int | None = None,
+        chat_id: int | None = None,
+        chat_ids: list[int] | set[int] | None = None,
+    ) -> dict[str, Any]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if search.strip():
+            like = f"%{search.strip()}%"
+            clauses.append(
+                "(subject LIKE ? OR body LIKE ? OR username LIKE ? OR display_name LIKE ? "
+                "OR CAST(user_id AS TEXT) LIKE ? OR CAST(id AS TEXT) LIKE ?)"
+            )
+            params += [like] * 6
+        if status:
+            clauses.append("status=?")
+            params.append(status)
+        if category:
+            clauses.append("category=?")
+            params.append(category)
+        if quality == "unreviewed":
+            clauses.append("(ai_quality IS NULL OR ai_quality='')")
+        elif quality:
+            clauses.append("ai_quality=?")
+            params.append(quality)
+        if user_id is not None:
+            clauses.append("user_id=?")
+            params.append(user_id)
+        if chat_id is not None:
+            clauses.append("chat_id=?")
+            params.append(chat_id)
+        if chat_ids is not None:
+            clause, id_params = _id_filter("chat_id", chat_ids)
+            clauses.append(clause)
+            params += id_params
+        where = "WHERE " + " AND ".join(clauses) if clauses else ""
+        page_size = min(max(page_size, 1), 100)
+        page = max(page, 1)
+        with self._reader() as conn:
+            total = conn.execute(f"SELECT COUNT(*) FROM tickets {where}", params).fetchone()[0]
+            rows = conn.execute(
+                f"SELECT * FROM tickets {where} ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
+                [*params, page_size, (page - 1) * page_size],
+            ).fetchall()
+        return _paged([dict(row) for row in rows], total, page, page_size)
+
+    def update_ticket(
+        self, ticket_id: int, *, actor: str, **fields: Any
+    ) -> dict[str, Any] | None:
+        allowed = {"status", "priority", "category", "assigned_to", "subject", "body"}
+        changes = {key: value for key, value in fields.items() if key in allowed and value is not None}
+        now = to_iso(utcnow())
+        if changes.get("status") in {"resolved", "rejected", "closed"}:
+            changes["closed_at"] = now
+        elif changes.get("status") in {"open", "in_progress"}:
+            changes["closed_at"] = None
+        with self._transaction() as conn:
+            exists = conn.execute("SELECT id FROM tickets WHERE id=?", (ticket_id,)).fetchone()
+            if not exists:
+                return None
+            if changes:
+                assignments = ", ".join(f"{key}=?" for key in changes)
+                conn.execute(
+                    f"UPDATE tickets SET {assignments}, updated_at=? WHERE id=?",
+                    [*changes.values(), now, ticket_id],
+                )
+                conn.execute(
+                    "INSERT INTO audit_log(created_at, actor, action, target, details) VALUES(?, ?, ?, ?, ?)",
+                    (now, actor, "ticket.update", str(ticket_id), ",".join(sorted(changes))),
+                )
+            row = conn.execute("SELECT * FROM tickets WHERE id=?", (ticket_id,)).fetchone()
+        return dict(row) if row else None
+
+    def set_ticket_auto_ai_review(self, ticket_id: int, enabled: bool) -> bool:
+        with self._transaction() as conn:
+            cur = conn.execute(
+                "UPDATE tickets SET auto_ai_review=? WHERE id=?", (int(enabled), ticket_id)
+            )
+            return bool(cur.rowcount)
+
+    def notify_staff_for_ticket(
+        self, ticket_id: int, *, settings: dict[str, Any], ai_quality: str = "",
+    ) -> bool:
+        """Atomically reserve a ticket notification; do not resend unavailable ones."""
+        ticket = self.get_ticket(ticket_id)
+        if not ticket or not bool(settings.get("alert_enabled", True)):
+            return False
+        with self._transaction() as conn:
+            cur = conn.execute(
+                "UPDATE tickets SET notified_at=? WHERE id=? AND notified_at IS NULL",
+                (to_iso(utcnow()), ticket_id),
+            )
+            if not cur.rowcount:
+                return False
+            conn.execute(
+                "INSERT INTO audit_log(created_at, actor, action, target, details) VALUES(?, ?, ?, ?, ?)",
+                (to_iso(utcnow()), "system", "ticket.staff_notified", str(ticket_id), ai_quality),
+            )
+            return True
+
+    def add_ticket_message(
+        self,
+        ticket_id: int,
+        *,
+        author_type: str,
+        author_id: str | None,
+        author_name: str | None,
+        body: str,
+        is_internal: bool = False,
+        now: datetime | None = None,
+    ) -> int:
+        if author_type not in {"user", "staff", "system"}:
+            raise ValueError("invalid author_type")
+        now = now or utcnow()
+        stamp = to_iso(now)
+        with self._transaction() as conn:
+            exists = conn.execute("SELECT status FROM tickets WHERE id=?", (ticket_id,)).fetchone()
+            if not exists:
+                raise ValueError("工单不存在")
+            cur = conn.execute(
+                "INSERT INTO ticket_messages(ticket_id, created_at, author_type, author_id, author_name, "
+                "body, is_internal) VALUES(?, ?, ?, ?, ?, ?, ?)",
+                (ticket_id, stamp, author_type, author_id, author_name, body.strip()[:5000], int(bool(is_internal))),
+            )
+            next_status = exists["status"]
+            if author_type == "staff" and exists["status"] == "open":
+                next_status = "in_progress"
+            conn.execute(
+                "UPDATE tickets SET updated_at=?, last_reply_at=?, status=? WHERE id=?",
+                (stamp, stamp, next_status, ticket_id),
+            )
+            return int(cur.lastrowid)
+
+    def list_ticket_messages(self, ticket_id: int, *, include_internal: bool = True) -> list[dict[str, Any]]:
+        where = "ticket_id=?" + ("" if include_internal else " AND is_internal=0")
+        with self._reader() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM ticket_messages WHERE {where} ORDER BY id", (ticket_id,)
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def set_ticket_ai_review(
+        self,
+        ticket_id: int,
+        *,
+        quality: str,
+        score: float,
+        reason: str,
+        suggestion: str,
+        priority: str,
+        model: str,
+        now: datetime | None = None,
+    ) -> bool:
+        now = now or utcnow()
+        with self._transaction() as conn:
+            cur = conn.execute(
+                "UPDATE tickets SET ai_quality=?, ai_quality_score=?, ai_quality_reason=?, "
+                "ai_suggestion=?, ai_priority=?, ai_model=?, ai_reviewed_at=?, updated_at=? WHERE id=?",
+                (quality, float(score), reason[:1000], suggestion[:2000], priority, model,
+                 to_iso(now), to_iso(now), ticket_id),
+            )
+            if cur.rowcount:
+                conn.execute(
+                    "INSERT INTO audit_log(created_at, actor, action, target, details) VALUES(?, ?, ?, ?, ?)",
+                    (to_iso(now), "ai", "ticket.ai_review", str(ticket_id), f"{quality} {score:.2f}"),
+                )
+            return bool(cur.rowcount)
+
+    def ticket_counts(self, *, user_id: int | None = None, chat_ids: list[int] | set[int] | None = None) -> dict[str, int]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if user_id is not None:
+            clauses.append("user_id=?")
+            params.append(user_id)
+        if chat_ids is not None:
+            clause, id_params = _id_filter("chat_id", chat_ids)
+            clauses.append(clause)
+            params += id_params
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        with self._reader() as conn:
+            rows = conn.execute(
+                f"SELECT status, COUNT(*) AS count FROM tickets{where} GROUP BY status", params
+            ).fetchall()
+        return {str(row["status"]): int(row["count"]) for row in rows}
+
+    # --------------------------------------------------------------- audit & backup
+    def list_audit(self, *, page: int = 1, page_size: int = 50, search: str = "") -> dict[str, Any]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        clauses.append("action NOT LIKE 'ai_provider.%' AND action NOT LIKE 'ai_route.%' AND action <> 'ticket.ai_review'")
+        if search.strip():
+            like = f"%{search.strip()}%"
+            clauses.append("(actor LIKE ? OR action LIKE ? OR target LIKE ? OR details LIKE ?)")
+            params += [like] * 4
+        where = " WHERE " + " AND ".join(clauses) if clauses else ""
+        page_size = min(max(page_size, 1), 200)
+        page = max(page, 1)
+        with self._reader() as conn:
+            total = conn.execute(f"SELECT COUNT(*) FROM audit_log{where}", params).fetchone()[0]
+            rows = conn.execute(
+                f"SELECT * FROM audit_log{where} ORDER BY id DESC LIMIT ? OFFSET ?",
+                [*params, page_size, (page - 1) * page_size],
+            ).fetchall()
+        return _paged([dict(row) for row in rows], total, page, page_size)
+
+    def snapshot_bytes(self) -> bytes:
+        """Return a consistent SQLite backup as bytes (for the WebUI download)."""
+        handle = tempfile.NamedTemporaryFile(delete=False, suffix=".sqlite")
+        temp_path = handle.name
+        handle.close()
+        try:
+            with self._reader() as source:
+                target = sqlite3.connect(temp_path)
+                try:
+                    source.backup(target)
+                finally:
+                    target.close()
+            return Path(temp_path).read_bytes()
+        finally:
+            try:
+                os.unlink(temp_path)
+            except OSError:
+                pass
+
+
+def _id_filter(column: str, ids: list[int] | set[int] | tuple[int, ...]) -> tuple[str, list[int]]:
+    values = sorted({int(value) for value in ids})
+    if not values:
+        return "0", []
+    return f"{column} IN ({', '.join('?' for _ in values)})", values
 
 
 def _paged(items: list[dict[str, Any]], total: int, page: int, page_size: int) -> dict[str, Any]:

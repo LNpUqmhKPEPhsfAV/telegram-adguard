@@ -32,12 +32,29 @@
         <label for="login-password">密码</label>
         <input id="login-password" name="password" type="password" autocomplete="current-password" required>
       </div>
-      <button class="btn btn-primary btn-block" type="submit">登录</button>
+      <button class="btn btn-primary btn-block" type="submit">管理员登录</button>
+    </form>
+
+    <form class="login-card login-card-code" method="post" action="/login/code" autocomplete="off">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="next" value="{{ next_url }}">
+      <div class="login-code-head">
+        <span class="login-code-icon" aria-hidden="true">✈</span>
+        <div>
+          <strong>Telegram 登录码</strong>
+          <p class="muted small">普通成员、群管理员和超级管理员均可在私聊向 bot 发送 <code>/login</code> 获取 5 分钟有效的一次性登录码。</p>
+        </div>
+      </div>
+      <div class="field">
+        <label for="login-code">一次性登录码</label>
+        <input id="login-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="例如 AB12CD34" maxlength="16" required>
+      </div>
+      <button class="btn btn-block" type="submit">用 Telegram 登录</button>
     </form>
 
     <p class="login-foot">
-      仅限授权管理员使用 · 登录状态由签名 Cookie 保存<br>
-      凭据来自环境变量 WEBUI_USERNAME / WEBUI_PASSWORD
+      普通成员可提交工单并查看自己的工单；群管理员仅能访问被授权的群组；超级管理员拥有全部权限。<br>
+      登录状态由签名 Cookie 保存；环境变量管理员仍可使用 WEBUI_USERNAME / WEBUI_PASSWORD。
     </p>
   </main>
 </body>

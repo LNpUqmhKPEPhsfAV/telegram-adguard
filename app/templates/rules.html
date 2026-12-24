@@ -1,0 +1,140 @@
+{% extends "base.html" %}
+{% block title %}自定义规则{% endblock %}
+{% block page_title %}自定义规则{% endblock %}
+
+{% block content %}
+<div class="page-stack">
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>自定义预过滤规则</h2>
+        <p class="card-sub">规则只作用于本地预过滤：命中后增加风险分，使消息更容易被送去 AI 复核。关键词用竖线 <code>|</code> 分隔多个词；正则表达式使用 Python 语法。</p>
+      </div>
+      <a class="btn btn-sm" href="/simulate{% if chat_id %}?chat_id={{ chat_id }}{% endif %}">去模拟测试</a>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-body">
+      <form method="get" action="/rules" class="filters-bar">
+        <div class="field">
+          <label for="rule-scope">规则作用域</label>
+          <select id="rule-scope" name="chat_id">
+            {% if is_super %}<option value="">全部规则（含各群独立规则）</option>{% endif %}
+            {% for group in scope_groups %}
+            <option value="{{ group.chat_id }}"{% if chat_id == group.chat_id %} selected{% endif %}>{{ group.title or ('群 ' ~ group.chat_id) }}（{{ group.chat_id }}）</option>
+            {% endfor %}
+          </select>
+        </div>
+        <button class="btn btn-sm" type="submit">切换</button>
+        <p class="hint">{% if chat_id %}当前显示群 {{ chat_id }} 的规则及其继承的全局规则。{% else %}当前显示所有规则。新建时将按下方作用域选择创建。{% endif %}</p>
+      </form>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>新增规则</h2>
+        <p class="card-sub">{% if chat_id %}这条规则只会在群 {{ chat_id }} 生效（以及所有群共用的全局规则）。{% elif is_super %}当前新建的是全局规则，对所有未覆盖的群生效；也可以先在上方选择具体群。{% else %}请选择要管理的群组。{% endif %}</p>
+      </div>
+    </div>
+    <div class="card-body">
+      <form method="post" action="/rules" class="form-grid">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="chat_id" value="{{ chat_id or '' }}">
+        <div class="field">
+          <label for="rule-name">规则名称</label>
+          <input id="rule-name" name="name" type="text" maxlength="100" placeholder="例如：博彩引流词" required>
+        </div>
+        <div class="field">
+          <label for="rule-type">匹配方式</label>
+          <select id="rule-type" name="match_type">
+            <option value="keyword">关键词（用 | 分隔）</option>
+            <option value="regex">正则表达式</option>
+          </select>
+        </div>
+        <div class="field field-wide">
+          <label for="rule-pattern">匹配内容</label>
+          <input id="rule-pattern" name="pattern" type="text" maxlength="500" class="mono" placeholder="例如：加微|日赚|USDT 返利" required>
+        </div>
+        <div class="field">
+          <label for="rule-risk">风险加分</label>
+          <input id="rule-risk" name="risk" type="number" min="1" max="10" step="1" value="2" required>
+          <span class="hint">1–10；预过滤风险分达到 2 即视为可疑。</span>
+        </div>
+        <div class="field field-check">
+          <label class="switch-row" for="rule-enabled">
+            <input type="hidden" name="explicit__enabled" value="1">
+            <input class="switch-input" id="rule-enabled" name="enabled" type="checkbox" value="1" checked>
+            <span class="switch-track" aria-hidden="true"></span>
+            <span class="switch-label">创建后立即启用</span>
+          </label>
+        </div>
+        <div class="field field-wide">
+          <button class="btn btn-primary" type="submit">添加规则</button>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>规则列表</h2>
+        <p class="card-sub">共 {{ rules|length }} 条 · 预过滤只决定是否送 AI 复核，不会单独删除消息</p>
+      </div>
+    </div>
+    {% if rules %}
+    <div class="table-wrap">
+      <table class="data rules-table">
+        <thead>
+          <tr>
+            <th>名称与匹配内容</th>
+            <th>作用域</th>
+            <th>方式</th>
+            <th>风险分</th>
+            <th>状态</th>
+            <th>操作</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for rule in rules %}
+          <tr>
+            <td>
+              <strong>{{ rule.name }}</strong>
+              <div class="rule-pattern mono">{{ rule.pattern }}</div>
+              <div class="muted small">创建于 {{ rule.created_at|dt_short }} · {{ rule.created_by or '—' }}</div>
+            </td>
+            <td><span class="badge badge-neutral">{{ rule.scope_label }}</span></td>
+            <td><span class="badge badge-info">{{ '正则' if rule.match_type == 'regex' else '关键词' }}</span></td>
+            <td><strong>{{ rule.risk }}</strong></td>
+            <td>
+              {% if rule.enabled %}<span class="badge badge-success">已启用</span>{% else %}<span class="badge badge-neutral">已停用</span>{% endif %}
+            </td>
+            <td>
+              <div class="row-actions">
+                <form method="post" action="/rules/{{ rule.id }}/toggle">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <button class="btn btn-sm" type="submit">{{ '停用' if rule.enabled else '启用' }}</button>
+                </form>
+                <form method="post" action="/rules/{{ rule.id }}/delete" data-confirm="确认删除规则「{{ rule.name }}」？">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <button class="btn btn-sm btn-danger" type="submit">删除</button>
+                </form>
+              </div>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <div class="empty">
+      <strong>还没有自定义规则</strong>
+      <span>可以在上方创建一条关键词或正则规则，然后到「预过滤模拟」测试它是否会命中。</span>
+    </div>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

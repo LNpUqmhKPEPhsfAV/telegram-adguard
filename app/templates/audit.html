@@ -1,0 +1,66 @@
+{% extends "base.html" %}
+{% from "_macros.html" import pager %}
+{% block title %}审计日志{% endblock %}
+{% block page_title %}审计日志{% endblock %}
+
+{% block content %}
+<div class="page-stack">
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>管理操作审计</h2>
+        <p class="card-sub">记录登录后管理操作、设置变更、AI 路由与授权调整等后台动作，便于追查“谁在什么时候改了什么”。</p>
+      </div>
+    </div>
+    <div class="card-body">
+      <form method="get" action="/audit" class="filters" role="search">
+        <div class="field grow">
+          <label for="audit-q">搜索</label>
+          <input id="audit-q" name="q" type="search" value="{{ q }}" placeholder="操作人、动作、目标或详情">
+        </div>
+        <div class="filter-actions">
+          <button class="btn btn-primary" type="submit">搜索</button>
+          <a class="btn btn-ghost" href="/audit">重置</a>
+          <a class="btn" href="/backup.sqlite">下载数据库备份</a>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>共 {{ audit.total }} 条记录</h2>
+        <p class="card-sub">每页 50 条 · 按时间倒序</p>
+      </div>
+    </div>
+    {% if audit["items"] %}
+    <div class="table-wrap">
+      <table class="data audit-table">
+        <thead>
+          <tr><th>时间</th><th>操作人</th><th>动作</th><th>目标</th><th>详情</th></tr>
+        </thead>
+        <tbody>
+          {% for item in audit["items"] %}
+          <tr>
+            <td><span class="last-seen">{{ item.created_at|dt_full }}</span></td>
+            <td><strong>{{ item.actor }}</strong></td>
+            <td><code class="small">{{ item.action }}</code></td>
+            <td class="mono small">{{ item.target or '—' }}</td>
+            <td class="audit-details small">{{ item.details or '—' }}</td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {{ pager(audit, prev_url, next_url, '条记录') }}
+    {% else %}
+    <div class="empty">
+      <strong>没有符合条件的审计记录</strong>
+      <span>换个搜索词，或等待管理员在后台进行操作。</span>
+      <a class="btn btn-sm" href="/audit">清空搜索</a>
+    </div>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

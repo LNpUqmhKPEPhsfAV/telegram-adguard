@@ -3,16 +3,50 @@
 {% block page_title %}阈值与开关{% endblock %}
 
 {% block content %}
-<form method="post" action="/settings" class="settings-form" id="settings-form">
-  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-  <div class="page-stack">
+<div class="page-stack">
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>设置作用域</h2>
+        <p class="card-sub">{% if is_super %}超级管理员可以编辑全局默认值，也可以为某个群设置独立覆盖。{% else %}群管理员只能编辑自己获授权群组的独立设置，其余键沿用全局默认。{% endif %}</p>
+      </div>
+    </div>
+    <div class="card-body">
+      {% if is_super or scope_groups %}
+      <form method="get" action="/settings" class="filters-bar">
+        <div class="field">
+          <label for="settings-scope">作用群组</label>
+          <select id="settings-scope" name="chat_id">
+            {% if is_super %}<option value="">全局默认</option>{% endif %}
+            {% for g in scope_groups %}
+            <option value="{{ g.chat_id }}"{% if chat_id == g.chat_id %} selected{% endif %}>{{ g.title }}（{{ g.chat_id }}）</option>
+            {% endfor %}
+          </select>
+        </div>
+        <button class="btn btn-sm" type="submit">切换</button>
+        <p class="hint">当前编辑：{% if chat_id %}群 {{ chat_id }} 的独立覆盖{% else %}全局默认{% endif %}。</p>
+      </form>
+      {% endif %}
+      {% if chat_id and has_overrides %}
+      <form method="post" action="/settings/reset" class="restore-form" data-confirm="确认清除这个群的全部独立设置，恢复使用全局默认？">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="chat_id" value="{{ chat_id }}">
+        <button class="btn btn-sm btn-danger" type="submit">清除本群覆盖，恢复全局默认</button>
+      </form>
+      {% endif %}
+    </div>
+  </section>
+
+  <form method="post" action="/settings" class="settings-form" id="settings-form">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+    <input type="hidden" name="chat_id" value="{{ chat_id or '' }}">
     {% for group in setting_groups %}
     <section class="card">
       <div class="card-head">
         <div>
           <h2>{{ group.name }}</h2>
           <p class="card-sub">
-            {% if group.name == '判定' %}模型只看可疑消息，阈值越高越保守{% elif group.name == '处置' %}按累计 strikes 自动升级禁言与封禁{% elif group.name == '观察期' %}新成员严查、老成员放宽，并控制账号池保留时间{% endif %}
+            {% if group.name == '判定' %}模型只看可疑消息，阈值越高越保守{% elif group.name == '处置' %}按累计 strikes 自动升级禁言与封禁{% elif group.name == '观察期' %}新成员严查、老成员放宽，并控制账号池保留时间{% elif group.name == '通知' %}告警为尽力通知，权限不足时不会影响删除与处罚{% endif %}
           </p>
         </div>
       </div>
@@ -22,6 +56,8 @@
           <div class="field{% if field.kind == 'bool' %} field-check{% endif %}">
             {% if field.kind == 'bool' %}
             <label class="switch-row" for="set-{{ field.key }}">
+              <input type="hidden" name="explicit__{{ field.key }}" value="1">
+              {% if chat_id and field.value %}<input type="hidden" name="{{ field.key }}" value="1">{% endif %}
               <input class="switch-input" id="set-{{ field.key }}" name="{{ field.key }}" type="checkbox"{% if field.value %} checked{% endif %}>
               <span class="switch-track" aria-hidden="true"></span>
               <span class="switch-label">{{ field.label }}</span>
@@ -46,9 +82,9 @@
     {% endfor %}
 
     <div class="save-bar card">
-      <p class="save-note">保存后写入 SQLite，机器人从下一条消息起即时生效。环境变量只在首次初始化时提供默认值。</p>
+      <p class="save-note">保存后写入 SQLite，机器人从下一条消息起即时生效。环境变量只在首次初始化时提供默认值。{% if chat_id %}此处只保存该群的覆盖键；留空的键继续继承全局默认。{% endif %}</p>
       <button class="btn btn-primary" type="submit">保存设置</button>
     </div>
-  </div>
-</form>
+  </form>
+</div>
 {% endblock %}

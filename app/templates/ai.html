@@ -1,0 +1,216 @@
+{% extends "base.html" %}
+{% block title %}AI 供应商与路由{% endblock %}
+{% block page_title %}AI 供应商与路由{% endblock %}
+
+{% block content %}
+<div class="page-stack">
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>多供应商 AI 路由</h2>
+        <p class="card-sub">自由添加 OpenAI 兼容接口供应商，为文本审核、视觉审核分别配置多条路由。按优先级从小到大尝试，失败自动回退到下一路由；全部不可用时回退到环境变量里的默认 AI 配置。</p>
+      </div>
+    </div>
+    <div class="card-body">
+      <div class="notice notice-warn">
+        <strong>密钥安全</strong>
+        <p>API Key 使用 <code>WEBUI_SECRET_KEY</code> 加密后写入 SQLite，页面只显示末 4 位提示。修改该环境变量后，旧密钥无法解密，需要重新录入供应商。</p>
+      </div>
+      <dl class="meta-grid">
+        <div><dt>首选文本路由</dt><dd>{% if text_route_id %}路由 #{{ text_route_id }}{% else %}<span class="muted">未指定，按优先级顺序使用全部文本路由</span>{% endif %}</dd></div>
+        <div><dt>首选视觉路由</dt><dd>{% if vision_route_id %}路由 #{{ vision_route_id }}{% else %}<span class="muted">未指定，按优先级顺序使用全部视觉路由</span>{% endif %}</dd></div>
+      </dl>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>已配置供应商</h2>
+        <p class="card-sub">共 {{ providers|length }} 个 · 删除供应商会同时删除它的路由</p>
+      </div>
+    </div>
+    {% if providers %}
+    <div class="table-wrap">
+      <table class="data">
+        <thead>
+          <tr><th>名称</th><th>Base URL</th><th>Key</th><th>超时</th><th>状态</th><th>操作</th></tr>
+        </thead>
+        <tbody>
+          {% for provider in providers %}
+          <tr>
+            <td>
+              <strong>{{ provider.name }}</strong>
+              {% if provider.note %}<div class="muted small">{{ provider.note }}</div>{% endif %}
+              <div class="muted small">#{{ provider.id }} · {{ provider.created_by or '—' }} · {{ provider.created_at|dt_short }}</div>
+            </td>
+            <td><span class="mono small">{{ provider.base_url }}</span></td>
+            <td><span class="mono small">{{ provider.key_hint or '已配置' }}</span></td>
+            <td>{{ provider.timeout_seconds }} 秒</td>
+            <td>{% if provider.enabled %}<span class="badge badge-success">已启用</span>{% else %}<span class="badge badge-neutral">已停用</span>{% endif %}</td>
+            <td>
+              <div class="row-actions">
+                <form method="post" action="/ai/providers/{{ provider.id }}/toggle">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <button class="btn btn-sm" type="submit">{{ '停用' if provider.enabled else '启用' }}</button>
+                </form>
+                <form method="post" action="/ai/providers/{{ provider.id }}/delete" data-confirm="确认删除供应商「{{ provider.name }}」及其全部路由？">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <button class="btn btn-sm btn-danger" type="submit">删除</button>
+                </form>
+              </div>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <div class="empty">
+      <strong>还没有 AI 供应商</strong>
+      <span>在下方添加第一个 OpenAI 兼容供应商（例如 DeepSeek、OpenAI 或其他中转服务）。</span>
+    </div>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>新增供应商</h2>
+        <p class="card-sub">Base URL 填到域名或前缀即可，系统会自动拼接 <code>/chat/completions</code>。</p>
+      </div>
+    </div>
+    <div class="card-body">
+      <form method="post" action="/ai/providers" class="form-grid">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="field">
+          <label for="provider-name">名称</label>
+          <input id="provider-name" name="name" type="text" maxlength="120" placeholder="例如：DeepSeek 官方" required>
+        </div>
+        <div class="field">
+          <label for="provider-url">Base URL</label>
+          <input id="provider-url" name="base_url" type="url" pattern="https?://[^\s]+" placeholder="https://api.deepseek.com" required>
+        </div>
+        <div class="field">
+          <label for="provider-key">API Key</label>
+          <input id="provider-key" name="api_key" type="password" autocomplete="new-password" placeholder="sk-…" required>
+          <span class="hint">添加后不再完整显示。</span>
+        </div>
+        <div class="field">
+          <label for="provider-timeout">超时（秒）</label>
+          <input id="provider-timeout" name="timeout_seconds" type="number" min="5" max="120" step="1" value="30" required>
+        </div>
+        <div class="field field-wide">
+          <label for="provider-note">备注（可选）</label>
+          <input id="provider-note" name="note" type="text" maxlength="500" placeholder="例如：仅用于文本审核；限流 60 RPM">
+        </div>
+        <div class="field field-wide">
+          <button class="btn btn-primary" type="submit">添加供应商</button>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>AI 路由</h2>
+        <p class="card-sub">共 {{ routes|length }} 条 · <code>text</code> 用于文本/工单初筛，<code>vision</code> 用于图片审核；数字越小越优先</p>
+      </div>
+    </div>
+    {% if routes %}
+    <div class="table-wrap">
+      <table class="data">
+        <thead>
+          <tr><th>路由</th><th>类型</th><th>供应商</th><th>模型</th><th>优先级</th><th>状态</th><th>操作</th></tr>
+        </thead>
+        <tbody>
+          {% for route in routes %}
+          <tr>
+            <td><strong>{{ route.label or ('路由 #' ~ route.id) }}</strong><div class="muted small">#{{ route.id }}</div></td>
+            <td><span class="badge badge-info">{{ '文本' if route.kind == 'text' else '视觉' }}</span></td>
+            <td>{{ route.provider_name }}{% if not route.provider_enabled %} <span class="badge badge-neutral">供应商已停用</span>{% endif %}</td>
+            <td><span class="mono small">{{ route.model }}</span></td>
+            <td><strong>{{ route.priority }}</strong></td>
+            <td>{% if route.enabled %}<span class="badge badge-success">已启用</span>{% else %}<span class="badge badge-neutral">已停用</span>{% endif %}</td>
+            <td>
+              <div class="row-actions">
+                <form method="post" action="/ai/routes/{{ route.id }}/toggle">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <button class="btn btn-sm" type="submit">{{ '停用' if route.enabled else '启用' }}</button>
+                </form>
+                <form method="post" action="/ai/routes/{{ route.id }}/delete" data-confirm="确认删除这条 AI 路由？">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <button class="btn btn-sm btn-danger" type="submit">删除</button>
+                </form>
+              </div>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <div class="empty">
+      <strong>还没有 AI 路由</strong>
+      <span>添加供应商后，在下方为它创建文本或视觉路由。</span>
+    </div>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>新增路由</h2>
+        <p class="card-sub">一个供应商可以添加多个模型；同一供应商、同一类型、同一模型只能出现一次。</p>
+      </div>
+    </div>
+    <div class="card-body">
+      <form method="post" action="/ai/routes" class="form-grid">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="field">
+          <label for="route-provider">供应商</label>
+          <select id="route-provider" name="provider_id" required>
+            <option value="">请选择</option>
+            {% for provider in providers %}
+            <option value="{{ provider.id }}">{{ provider.name }}{% if not provider.enabled %}（已停用）{% endif %}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="field">
+          <label for="route-kind">类型</label>
+          <select id="route-kind" name="kind">
+            <option value="text">文本审核（text）</option>
+            <option value="vision">视觉审核（vision）</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="route-model">模型名</label>
+          <input id="route-model" name="model" type="text" maxlength="200" placeholder="例如：deepseek-chat" required>
+        </div>
+        <div class="field">
+          <label for="route-label">显示名称（可选）</label>
+          <input id="route-label" name="label" type="text" maxlength="120" placeholder="例如：DeepSeek 主审核">
+        </div>
+        <div class="field">
+          <label for="route-priority">优先级</label>
+          <input id="route-priority" name="priority" type="number" min="0" max="10000" step="1" value="100" required>
+          <span class="hint">数字越小越先尝试。</span>
+        </div>
+        <div class="field field-check">
+          <label class="switch-row" for="route-enabled">
+            <input type="hidden" name="explicit__enabled" value="1">
+            <input class="switch-input" id="route-enabled" name="enabled" type="checkbox" value="1" checked>
+            <span class="switch-track" aria-hidden="true"></span>
+            <span class="switch-label">创建后立即启用</span>
+          </label>
+        </div>
+        <div class="field field-wide">
+          <button class="btn btn-primary" type="submit"{% if not providers %} disabled{% endif %}>添加路由</button>
+          {% if not providers %}<span class="hint">请先添加供应商。</span>{% endif %}
+        </div>
+      </form>
+    </div>
+  </section>
+</div>
+{% endblock %}

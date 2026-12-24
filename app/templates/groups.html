@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block title %}选择群组{% endblock %}
+{% block page_title %}选择群组{% endblock %}
+
+{% block content %}
+<div class="page-stack">
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>授权范围内的群组</h2>
+        <p class="card-sub">设置与自定义规则按群组隔离。请选择一个群组，查看它继承的全局配置和本群设置。</p>
+      </div>
+    </div>
+    {% if groups %}
+    <div class="table-wrap">
+      <table class="data">
+        <thead><tr><th>群组</th><th>群组 ID</th><th>配置</th></tr></thead>
+        <tbody>
+          {% for group in groups %}
+          <tr>
+            <td><strong>{{ group.title or ('群 ' ~ group.chat_id) }}</strong>{% if group.username %}<div class="muted small">@{{ group.username }}</div>{% endif %}</td>
+            <td><span class="mono small">{{ group.chat_id }}</span></td>
+            <td>
+              <div class="row-actions">
+                <a class="btn btn-sm" href="/settings?chat_id={{ group.chat_id }}">群组设置</a>
+                <a class="btn btn-sm" href="/rules?chat_id={{ group.chat_id }}">自定义规则</a>
+              </div>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <div class="empty">
+      <strong>没有已记录的授权群组</strong>
+      <span>请先让 bot 进入群组并收到一条消息，再刷新本页。</span>
+    </div>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

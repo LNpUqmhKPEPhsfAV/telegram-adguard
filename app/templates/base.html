@@ -18,26 +18,69 @@
       </a>
       <nav class="nav" aria-label="主导航">
         <span class="nav-section">工作台</span>
+        {% if is_super or 'stats' in permissions %}
         <a class="nav-link{% if request.url.path == '/' %} active{% endif %}" href="/"{% if request.url.path == '/' %} aria-current="page"{% endif %}>
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
           <span>运行概览</span>
         </a>
+        {% endif %}
+        {% if is_super or 'logs' in permissions %}
         <a class="nav-link{% if request.url.path.startswith('/logs') %} active{% endif %}" href="/logs"{% if request.url.path.startswith('/logs') %} aria-current="page"{% endif %}>
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 6h13M8 12h13M8 18h13"/><circle cx="3.5" cy="6" r="1"/><circle cx="3.5" cy="12" r="1"/><circle cx="3.5" cy="18" r="1"/></svg>
           <span>拦截日志</span>
         </a>
+        {% endif %}
+        <a class="nav-link{% if request.url.path.startswith('/tickets') %} active{% endif %}" href="/tickets"{% if request.url.path.startswith('/tickets') %} aria-current="page"{% endif %}>
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2Z"/><path d="M8 8h8M8 12h8M8 16h5"/></svg>
+          <span>工单{% if open_tickets %} <span class="badge badge-warn">{{ open_tickets }}</span>{% endif %}</span>
+        </a>
+        {% if is_super %}
         <a class="nav-link{% if request.url.path.startswith('/pool') %} active{% endif %}" href="/pool"{% if request.url.path.startswith('/pool') %} aria-current="page"{% endif %}>
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87M16 3.13a4 4 0 0 1 0 7.75"/></svg>
           <span>广告账号池</span>
         </a>
+        {% endif %}
+        {% if is_super or 'whitelist' in permissions %}
         <a class="nav-link{% if request.url.path.startswith('/whitelist') %} active{% endif %}" href="/whitelist"{% if request.url.path.startswith('/whitelist') %} aria-current="page"{% endif %}>
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><path d="m9 11 3 3L22 4"/></svg>
           <span>白名单</span>
         </a>
+        {% endif %}
+        {% if is_super or 'settings' in permissions %}
         <a class="nav-link{% if request.url.path.startswith('/settings') %} active{% endif %}" href="/settings"{% if request.url.path.startswith('/settings') %} aria-current="page"{% endif %}>
           <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></svg>
           <span>阈值与开关</span>
         </a>
+        {% endif %}
+        {% if is_super or 'rules' in permissions %}
+        <a class="nav-link{% if request.url.path.startswith('/rules') %} active{% endif %}" href="/rules"{% if request.url.path.startswith('/rules') %} aria-current="page"{% endif %}>
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="18" cy="18" r="2.5"/></svg>
+          <span>自定义规则</span>
+        </a>
+        <a class="nav-link{% if request.url.path.startswith('/simulate') %} active{% endif %}" href="/simulate"{% if request.url.path.startswith('/simulate') %} aria-current="page"{% endif %}>
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 3h6M10 3v6l-5 9a2 2 0 0 0 1.7 3h10.6a2 2 0 0 0 1.7-3l-5-9V3"/></svg>
+          <span>预过滤模拟</span>
+        </a>
+        {% endif %}
+        {% if is_super %}
+        <span class="nav-section">系统</span>
+        <a class="nav-link{% if request.url.path.startswith('/ai') %} active{% endif %}" href="/ai"{% if request.url.path.startswith('/ai') %} aria-current="page"{% endif %}>
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/><circle cx="12" cy="12" r="4"/></svg>
+          <span>AI 供应商与路由</span>
+        </a>
+        <a class="nav-link{% if request.url.path.startswith('/grants') %} active{% endif %}" href="/grants"{% if request.url.path.startswith('/grants') %} aria-current="page"{% endif %}>
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="m16 11 2 2 4-4"/></svg>
+          <span>群组授权</span>
+        </a>
+        <a class="nav-link{% if request.url.path.startswith('/audit') %} active{% endif %}" href="/audit"{% if request.url.path.startswith('/audit') %} aria-current="page"{% endif %}>
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 8v4l3 2"/><circle cx="12" cy="12" r="9"/></svg>
+          <span>审计日志</span>
+        </a>
+        <a class="nav-link" href="/backup.sqlite">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m0 0 4-4m-4 4-4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+          <span>下载数据库备份</span>
+        </a>
+        {% endif %}
       </nav>
       <div class="sidebar-foot">
         <span class="status-dot" aria-hidden="true"></span>
@@ -53,8 +96,8 @@
         </div>
         <div class="topbar-right">
           <span class="user-chip" title="当前登录管理员">
-            <span class="user-avatar" aria-hidden="true">{{ username[:1]|upper }}</span>
-            <span class="user-name">{{ username }}</span>
+            <span class="user-avatar" aria-hidden="true">{{ (display_name or username)[:1]|upper }}</span>
+            <span class="user-name">{{ display_name or username }} <small class="muted">· {{ role_label }}</small></span>
           </span>
           <form method="post" action="/logout" class="inline-form">
             <input type="hidden" name="csrf_token" value="{{ csrf_token }}">

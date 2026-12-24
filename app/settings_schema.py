@@ -71,6 +71,14 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
         "关闭后所有非空文本都会送去模型，调用量会明显增加。",
     ),
     SettingSpec(
+        "text_route_id", "int", 0, "TEXT_ROUTE_ID", "文本模型路线", "AI 路由",
+        "0 表示按优先级自动尝试所有文本路线；选择具体路线时优先使用它，失败后仍自动回退。", 0, 1_000_000,
+    ),
+    SettingSpec(
+        "vision_route_id", "int", 0, "VISION_ROUTE_ID", "视觉模型路线", "AI 路由",
+        "0 表示按优先级自动尝试所有视觉路线；选择具体路线时优先使用它，失败后仍自动回退。", 0, 1_000_000,
+    ),
+    SettingSpec(
         "image_scan_mode", "select", "suspicious", "IMAGE_SCAN_MODE", "图片识别范围", "判定",
         "suspicious：新成员、转发、频道马甲或有可疑文案的图片；all：所有图片；off：关闭。",
         choices=(("off", "关闭"), ("suspicious", "仅可疑图片"), ("all", "所有图片")),
@@ -114,6 +122,14 @@ SETTING_SPECS: tuple[SettingSpec, ...] = (
     SettingSpec(
         "appeal_whitelist_days", "int", 7, "APPEAL_WHITELIST_DAYS", "申诉解封加白期（天）", "观察期",
         "管理员解封后可给予的临时免疫期；0 表示不解封加白。", 0, 365,
+    ),
+    SettingSpec(
+        "alert_enabled", "bool", True, "ALERT_ENABLED", "启用管理员告警", "通知",
+        "按群控制是否向 ALERT_CHAT_IDS 配置的管理员私聊或值班群发送告警；未配置接收方时不发送。",
+    ),
+    SettingSpec(
+        "ticket_auto_ai_review", "bool", True, "TICKET_AUTO_AI_REVIEW", "新工单自动 AI 初筛", "通知",
+        "关闭后新建工单不自动调用模型，管理员仍可在工单详情手动初筛。仅影响之后创建的工单。",
     ),
 )
 

@@ -79,6 +79,7 @@ class FakeBot:
     def __init__(self) -> None:
         self.deleted: list[dict[str, object]] = []
         self.bans: list[dict[str, object]] = []
+        self.sent_messages: list[dict[str, object]] = []
 
     async def delete_message(self, **kwargs: object) -> None:
         self.deleted.append(dict(kwargs))
@@ -94,6 +95,9 @@ class FakeBot:
 
     async def decline_chat_join_request(self, **kwargs: object) -> None:
         return None
+
+    async def send_message(self, **kwargs: object) -> None:
+        self.sent_messages.append(dict(kwargs))
 
     async def get_chat_member(self, chat_id: int, user_id: int) -> SimpleNamespace:
         return SimpleNamespace(status="member")

@@ -49,6 +49,7 @@
         <div class="run-chip"><span>AI 失败</span><strong class="{% if today.ai_failures %}text-danger{% endif %}">{{ today.ai_failures }}</strong></div>
         <div class="run-chip"><span>账号池限制</span><strong>{{ today.pool_restricted }}</strong></div>
         <div class="run-chip"><span>误杀已恢复</span><strong>{{ today.restored }}</strong></div>
+        <div class="run-chip"><span>已发管理员告警</span><strong>{{ today.alerts_sent }}</strong></div>
       </div>
       {% if today.ai_failures %}
       <div class="alert alert-warning alert-inline" role="status">

@@ -22,7 +22,10 @@
 | 图片 | 可选视觉模型；按 `image_scan_mode` 对可疑/全部图片送审，识别二维码、广告图等；无视觉模型时跳过图片，不影响文字链路 |
 | 入群资料 | 启用入群申请（Join Request）时，检查可见的申请简介 `bio`，并尝试用视觉模型检查头像；命中则拒绝入群申请并记日志/样本 |
 | 管理命令 | `/ban` `/unban` `/whitelist` `/restore` `/stats` `/help`，仅群管理员可用 |
-| WebUI | 登录鉴权、CSRF 防护、HttpOnly + SameSite=Lax 会话 Cookie；概览图表、拦截日志与筛选、一键恢复、账号池与解封、白名单、阈值与开关 |
+| WebUI | 管理员密码或 Telegram 一次性登录码；CSRF 防护与 HttpOnly + SameSite=Lax 会话 Cookie；概览图表、拦截日志与筛选、一键恢复、账号池与解封、白名单、设置、工单中心、自定义规则/模拟、多供应商 AI 路由、群组授权、审计和备份 |
+| 多租户权限 | 超级管理员管理全局与各群；群主授权委托管理员按群与权限操作日志/恢复/设置/规则/白名单/工单；普通 Telegram 用户仅提交、查看和回复自己的工单 |
+| AI 工单 | Telegram 或 WebUI 创建工单、分类/优先级/状态流转、回复、内部备注；管理员选择性 AI 初筛仅辅助定位，不自动审批、降级或改变可见范围；可配置告警通知 |
+| 扩展与审计 | 自定义关键词/正则只参与本地预过滤；模拟页评估而不调用模型或执行处置；管理操作审计页、超级管理员下载 SQLite 在线备份 |
 | 部署 | Docker Compose 双容器共享 SQLite 数据卷；环境变量配置；Nginx HTTPS 反代示例 |
 
 ---
@@ -44,10 +47,10 @@ bot 容器 (python-telegram-bot)
    SQLite (WAL)  ← 共享命名卷 adguard_data
           ▲
 webui 容器 (FastAPI + Jinja2 + Chart.js 静态文件)
-   └─ 登录 → 概览 / 日志 / 账号池 / 白名单 / 设置
+   └─ 登录 → 概览 / 工单 / 日志 / 规则 / AI 路由 / 群组与授权 / 审计
 ```
 
-- `app/bot.py`：Telegram 事件处理与命令；`app/prefilter.py`、`app/normalize.py`：本地判定；`app/ai.py`：模型调用、JSON 解析与缓存；`app/repository.py`：SQLite 访问；`app/admin_actions.py`：恢复/解封的 Telegram 与 DB 联动；`app/webui.py`：Web 应用。
+- `app/bot.py`：Telegram 事件处理与命令；`app/prefilter.py`、`app/normalize.py`：本地判定；`app/ai.py`：模型调用、JSON 解析与缓存；`app/repository.py`：SQLite 访问；`app/admin_actions.py`：恢复/解封的 Telegram 与 DB 联动；`app/webui.py`：Web 应用；`app/tickets.py`、`app/ticket_alerts.py`：工单与告警；`app/crypto.py`：AI 供应商密钥加密。
 - 文本模型默认 `AI_BASE_URL=https://api.deepseek.com`、`AI_MODEL=deepseek-chat`，改这两个即可换任意 OpenAI 兼容服务。
 - **bot 使用 long polling，不需要公网 webhook。** WebUI 默认只监听宿主机 `127.0.0.1:${WEBUI_BIND_PORT:-8080}`，通过 Nginx 暴露 HTTPS。
 
@@ -90,6 +93,8 @@ openssl rand -hex 32     # 生成 WEBUI_SECRET_KEY
 | `AI_VISION_MODEL` | 视觉模型名；**留空即关闭图片/头像识别**。`AI_VISION_BASE_URL`、`AI_VISION_API_KEY` 留空时回退到文本模型配置 |
 | `AI_VISION_TIMEOUT_SECONDS` / `VISION_MAX_IMAGE_BYTES` | 视觉超时与图片大小上限 |
 | `DATABASE_PATH` | SQLite 路径；compose 内固定为 `/app/data/adguard.db` |
+| `ALERT_ENABLED` / `TICKET_AUTO_AI_REVIEW` | 初始告警开关与新工单自动 AI 初筛开关（随后以各群设置为准） |
+| `SUPER_ADMIN_IDS` | 可选逗号分隔 Telegram 数字 ID；这些用户使用 `/login` 登录码后获得超级管理员权限 |
 | `TIMEZONE` | 统计“今日”的时区，默认 `Asia/Shanghai` |
 | `THRESHOLD` | 判定阈值，默认 `0.75`，范围 0.50–0.99 |
 | `AI_ENABLED` / `PREFILTER_ENABLED` | 是否调用模型 / 是否启用预过滤。`AI_ENABLED=false` 时不调用模型，但账号池命中仍会处置 |
@@ -129,14 +134,20 @@ ssh -L 8080:127.0.0.1:8080 user@your-vps
 # 本地浏览器打开 http://127.0.0.1:8080
 ```
 
-生产环境建议按下一节配置 Nginx HTTPS。用 `.env` 中的 `WEBUI_USERNAME` / `WEBUI_PASSWORD` 登录。
+生产环境建议按下一节配置 Nginx/Caddy HTTPS。管理员可用 `.env` 中的 `WEBUI_USERNAME` / `WEBUI_PASSWORD` 登录；其他使用者在私聊 bot 发送 `/login`，用 5 分钟内有效、仅用一次的 8 位登录码登录。`SUPER_ADMIN_IDS` 中的 Telegram 用户也是超管。
+
+群主在群内发送 `/grant [数字用户ID] [权限，逗号分隔]` 授权本群 WebUI 管理权限，省略参数时授权自己；`/revoke <用户ID>` 撤销，`/grants` 查看。权限值为 `logs` / `restore` / `settings` / `rules` / `whitelist` / `stats` / `tickets`，也可在超管的 WebUI「群组授权」页配置或撤销。普通成员只能查看和提交自己的工单；委托管理员仅能访问被授权的群组与权限；AI 路由、授权、账号池、审计与备份仅限超管。`/grant` 是 WebUI 委托权限，不替代 Telegram 群内的管理员命令权限。
 
 页面：
 - **概览**：今日拦截/删除/恢复、趋势图、分类占比。
 - **拦截日志**：按群、日期、分类、是否已恢复、关键词筛选；展开原文/归一化文本/模型理由/预过滤理由/分数；对误杀点「恢复」。
 - **账号池**：查看样本与命中次数；「解封/释放」会尝试在各已知群解除禁言/封禁、清 strikes 与池记录，并按填写的天数加白。
 - **白名单**：按用户/频道 ID 或已知群添加；可设永久或到期时间；白名单只豁免后续消息，不自动解除已有处罚。
-- **设置**：阈值、AI/预过滤开关、图片模式、观察期、缓存、strikes 阈值、禁言分钟、池 TTL、解封加白天数。
+- **设置**：阈值、AI/预过滤开关、图片模式、观察期、缓存、strikes 阈值、禁言分钟、池 TTL、解封加白天数、告警和新工单 AI 初筛；支持默认设置与按群覆盖、恢复继承。
+- **工单**：用户与委托管理员看到工单中心；按状态/分类/质量筛选，创建工单、回复、内部备注、状态流转与按需 AI 初筛。
+- **规则与模拟**：范围（全局或指定群）内的自定义关键词（`|` 分隔）或 Python 正则、风险权重和开关；仅增加预过滤风险分，不直接处罚。模拟页评估，不删除/处罚，也不调用真实模型，用于校准误伤。
+- **AI 路由**：超管添加 OpenAI 兼容供应商，为文本/视觉配置模型名、启用状态、优先级，失败回退到其他已启用路由及环境变量默认配置。Key 使用 `WEBUI_SECRET_KEY` 派生密钥加密入库，页面只显示末 4 位；更换会话密钥后旧供应商 Key 不能解密，需重新录入。请使用独立的加密备份保护数据库和会话密钥。
+- **审计与备份**：超管查看管理操作审计，在线下载 SQLite 备份。
 
 所有写操作都有 CSRF token；恢复日志采用“先成功重发原消息，再解除处罚并回滚数据库”的顺序，重发失败时不会把日志标记为已恢复。解除处罚失败时仍会回滚数据库并在页面提示，必要时用 `/unban` 手动处理。
 
@@ -152,12 +163,16 @@ ssh -L 8080:127.0.0.1:8080 user@your-vps
 | `/whitelist [用户ID或@username] [天数|0=永久] [原因]` | 加入当前群白名单；可回复目标消息后使用 |
 | `/restore <日志ID>` | 误杀一键恢复：重发消息、解除处罚、回滚计数、回喂误杀样本。日志 ID 在 WebUI 日志页可见 |
 | `/stats` | 当前群今日与近 7 日统计 |
+| `/ticket 标题 \| 正文` | 群内提交工单；`/ticket <ID>` 查进度，`/ticket reply <ID> 内容` 追加回复 |
+| `/tickets` / `/reply <ID> 内容` | 查看自己/获授权群的工单；有对应权限的管理员回复工单，通知申请人 |
+| `/id` / `/login` / `/panel` | `/id` 查看群/用户 ID；私聊 bot 用 `/login` 获取 WebUI 登录码；`/panel` 打开群设置面板 |
+| `/grant` / `/revoke` / `/grants` | 群主管理本群 WebUI 委托授权 |
 
 命令在群内回复结果；非管理员会被忽略/拒绝。群管理员、白名单用户与 bot 自身不进入自动审核。回复消息操作按消息作者或频道发送者定位目标。
 
 ---
 
-## 反代示例（Nginx + HTTPS）
+## 反代示例（Nginx / Caddy + HTTPS）
 
 仓库提供了可直接改域名的 [`deploy/nginx-adguard.conf.example`](deploy/nginx-adguard.conf.example)，核心如下：
 
@@ -190,7 +205,7 @@ server {
 }
 ```
 
-步骤（以 Ubuntu + Nginx + certbot 为例）：
+也可使用 Caddy 自动申请/续期 HTTPS 证书；示例见 `deploy/Caddyfile.example`，域名替换为你的域名、`docker compose up -d` 后启动 Caddy 并确保 80/443 可访问。以下为 Nginx 示例步骤（以 Ubuntu + Nginx + certbot 为例）：
 
 1. DNS A/AAAA 记录指向 VPS；`docker-compose.yml` 默认只发布 `127.0.0.1:8080`，公网只能经反代进入。
 2. 申请证书（二选一）：`certbot certonly --standalone -d adguard.example.com`（先停 80 占用）或使用 `certbot --nginx`；把示例里的域名与证书路径改对。
@@ -241,7 +256,8 @@ python -m venv .venv
 .venv/Scripts/python -m unittest discover -s tests -v
 ```
 
-- 32 个 unittest 全部通过：预过滤/归一化、模型 JSON 解析与缓存（MockTransport）、strikes/账号池/白名单/清理/恢复/日志排序、误杀恢复动作（含并发恢复只重发一次）、WebUI 登录/CSRF/页面筛选/恢复/解封/加白/设置、频道身份 sender_chat 送审、真实 bot 跳过、编辑不重复计数、并发编辑只处罚一次、时区日界、消息认领与过期。
+- 40 个 unittest 全部通过：预过滤/归一化、模型 JSON 解析与缓存（MockTransport）、strikes/账号池/白名单/清理/恢复/日志排序、误杀恢复动作（含并发恢复只重发一次）、WebUI 登录/CSRF/页面筛选/恢复/解封/加白/设置、频道身份 sender_chat 送审、真实 bot 跳过、编辑不重复计数、并发编辑只处罚一次、时区日界、消息认领与过期。
+- 新增测试覆盖群组/用户权限隔离、工单 AI 初筛不越权与仅切换开关、告警一次性与群开关、加密密钥存储、继承设置不覆盖、正则可选切换与按群/权限校验。
 - `python -m compileall -q app tests` 通过。
 - 本开发环境**没有 Docker**，因此 `docker compose up` 与镜像构建尚未在本地执行；首次在 VPS 上运行请留意 `docker compose logs -f bot` 与 `webui` 日志。
 - **尚未连接真实 Telegram / DeepSeek 做端到端验证。** 建议上线前：
@@ -260,7 +276,8 @@ python -m venv .venv
 - 模型判定存在误报漏报；上线初期建议阈值偏保守并结合恢复功能。自动审核不替代人工管理。
 - SQLite WAL 适合单 bot 实例 + 低并发 WebUI。同一消息的并发原始/编辑更新由进程内 SQLite 认领表去重（600 秒 TTL），但**不要**为 bot 启动多个副本（Telegram polling 会重复处理更新）。
 - 时间过滤使用 UTC 存储字符串；WebUI 展示按 `TIMEZONE` 转换；日志页的按日期筛选基于 UTC 日期；概览的趋势与分类占比按 `TIMEZONE` 的本地日界计算。
-- WebUI 未内置密码找回、多用户/RBAC；登录限速是单进程内存级（重启清空），公网部署请叠加 Nginx 限速、fail2ban 或来源 IP 白名单。
+- WebUI 使用管理员密码或 Telegram 一次性登录码（不是独立用户密码体系）；委托管理员按群组权限隔离，不能完整替代组织级 SSO。管理员密码无找回；登录限速是单进程内存级（重启清空），公网部署请叠加反代限速、fail2ban 或来源 IP 白名单。
+- 日志日期筛选按 UTC 日期；工单 AI 初筛是辅助信息，管理员应确认证据，系统不会因工单 AI 分数自动解封/加白或改变优先级。
 
 ---
 
@@ -278,14 +295,19 @@ telegram-adguard/
 │  ├─ admin_actions.py     # 误杀恢复、解封/加白的联动操作
 │  ├─ config.py            # 环境变量与校验
 │  ├─ settings_schema.py   # WebUI 设置项定义
+│  ├─ tickets.py           # 工单权限、分类与 AI 初筛
+│  ├─ ticket_alerts.py     # 通知管理员
+│  ├─ crypto.py            # AI 密钥加密
 │  ├─ telegram_api.py      # 直接 Bot API 调用（重发消息、解除处罚）
 │  ├─ webui.py             # FastAPI 应用与路由
 │  ├─ schema.sql           # 数据库结构
 │  ├─ templates/           # Jinja2 页面
 │  └─ static/              # CSS / JS / 本地 Chart.js
 ├─ deploy/nginx-adguard.conf.example
+├─ deploy/Caddyfile.example
 ├─ tests/test_core.py
 ├─ tests/test_webui.py
+├─ tests/test_tickets.py
 ├─ Dockerfile
 ├─ docker-compose.yml
 ├─ requirements.txt

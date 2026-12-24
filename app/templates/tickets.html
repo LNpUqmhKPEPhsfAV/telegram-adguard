@@ -1,0 +1,188 @@
+{% extends "base.html" %}
+{% from "_macros.html" import pager %}
+{% block title %}{% if staff_mode %}工单中心{% else %}我的工单{% endif %}{% endblock %}
+{% block page_title %}{% if staff_mode %}工单中心{% else %}我的工单{% endif %}{% endblock %}
+
+{% block content %}
+<div class="page-stack">
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>{% if staff_mode %}工单中心{% else %}我的工单{% endif %}</h2>
+        <p class="card-sub">
+          {% if staff_mode %}
+          查看并处理授权群组内的用户工单；AI 初筛只作参考，最终结论由管理员判断。
+          {% else %}
+          提交申诉、误杀反馈或白名单申请，并在这里跟踪处理进度。
+          {% endif %}
+        </p>
+      </div>
+      <a class="btn btn-primary btn-sm" href="#new-ticket">＋ 新建工单</a>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-body">
+      <form class="filters" method="get" action="/tickets" role="search">
+        <div class="field grow">
+          <label for="ticket-q">搜索</label>
+          <input id="ticket-q" name="q" type="search" value="{{ filters.q }}" placeholder="标题、正文、用户名或编号">
+        </div>
+        <div class="field">
+          <label for="ticket-status">状态</label>
+          <select id="ticket-status" name="status">
+            <option value="">全部状态</option>
+            {% for key, label in status_options %}
+            <option value="{{ key }}"{% if filters.status == key %} selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="field">
+          <label for="ticket-category">分类</label>
+          <select id="ticket-category" name="category">
+            <option value="">全部分类</option>
+            {% for key, label in category_options %}
+            <option value="{{ key }}"{% if filters.category == key %} selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        <div class="field">
+          <label for="ticket-quality">AI 初筛</label>
+          <select id="ticket-quality" name="quality">
+            <option value="">全部</option>
+            {% for key, label in quality_options %}
+            <option value="{{ key }}"{% if filters.quality == key %} selected{% endif %}>{{ label }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        {% if staff_mode %}<input type="hidden" name="mine" value="{{ filters.mine }}">{% endif %}
+        <div class="filter-actions">
+          <button class="btn btn-primary" type="submit">筛选</button>
+          <a class="btn btn-ghost" href="/tickets{% if not staff_mode %}?mine=1{% endif %}">重置</a>
+        </div>
+      </form>
+      {% if staff_mode %}
+      <div class="toolbar-inline">
+        <a class="btn btn-sm{% if filters.mine %} btn-primary{% endif %}" href="/tickets?mine=1">只看我的工单</a>
+        <a class="btn btn-sm{% if not filters.mine %} btn-primary{% endif %}" href="/tickets">全部授权群工单</a>
+      </div>
+      {% endif %}
+    </div>
+  </section>
+
+  <section class="card" id="new-ticket">
+    <div class="card-head">
+      <div>
+        <h2>新建工单</h2>
+        <p class="card-sub">写清楚群组、发生了什么、希望如何处理。不要填写密码、bot token 或其他敏感凭据。</p>
+      </div>
+    </div>
+    <div class="card-body">
+      <form method="post" action="/tickets" class="form-grid">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="field">
+          <label for="ticket-subject">标题</label>
+          <input id="ticket-subject" name="subject" type="text" maxlength="200" placeholder="例如：账号被误禁言，请帮忙查看" required>
+        </div>
+        <div class="field">
+          <label for="ticket-new-category">分类</label>
+          <select id="ticket-new-category" name="category">
+            {% for key, label in category_options %}
+            <option value="{{ key }}">{{ label }}</option>
+            {% endfor %}
+          </select>
+        </div>
+        {% if staff_mode and groups %}
+        <div class="field">
+          <label for="ticket-chat">关联群组</label>
+          <select id="ticket-chat" name="chat_id">
+            <option value="">不关联特定群组</option>
+            {% for group in groups %}
+            <option value="{{ group.chat_id }}">{{ group.title or ('群 ' ~ group.chat_id) }}（{{ group.chat_id }}）</option>
+            {% endfor %}
+          </select>
+        </div>
+        {% else %}
+        <div class="field">
+          <label for="ticket-chat">关联群组 ID（可选）</label>
+          <input id="ticket-chat" name="chat_id" type="number" placeholder="例如 -1001234567890">
+        </div>
+        {% endif %}
+        <div class="field">
+          <label for="ticket-log">关联拦截日志 ID（可选）</label>
+          <input id="ticket-log" name="related_log_id" type="number" min="1" placeholder="在拦截日志里可以看到编号">
+        </div>
+        <div class="field field-wide">
+          <label for="ticket-body">正文</label>
+          <textarea id="ticket-body" name="body" rows="6" maxlength="5000" placeholder="请描述具体情况、发生时间与你的诉求。" required></textarea>
+          {% if not ticket_auto_ai_review %}<div class="notice notice-warn">新工单的自动 AI 初筛已在本页群组的设置中关闭；提交后不会自动调用模型，管理员可在工单详情手动运行。</div>{% endif %}
+          <span class="hint">至少 5 个字。{% if ticket_auto_ai_review %}提交后将尝试自动生成一条 AI 初筛供管理员参考。{% else %}管理员可在工单详情按需运行 AI 初筛。{% endif %}</span>
+        </div>
+        <div class="field field-wide">
+          <button class="btn btn-primary" type="submit">提交工单</button>
+        </div>
+      </form>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>共 {{ tickets.total }} 条工单</h2>
+        <p class="card-sub">按最近更新时间倒序 · 点击标题查看对话与 AI 初筛</p>
+      </div>
+    </div>
+    {% if tickets["items"] %}
+    <div class="table-wrap">
+      <table class="data tickets-table">
+        <thead>
+          <tr>
+            <th>工单</th>
+            <th>分类</th>
+            <th>状态 / 优先级</th>
+            <th>AI 初筛</th>
+            <th>{% if staff_mode %}提交人 / 群组{% else %}群组{% endif %}</th>
+            <th>最近更新</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for ticket in tickets["items"] %}
+          <tr>
+            <td>
+              <a class="link-strong" href="/tickets/{{ ticket.id }}">#{{ ticket.id }} · {{ ticket.subject }}</a>
+              <div class="muted small">创建于 {{ ticket.created_at|dt_short }}{% if ticket.related_log_id %} · 关联日志 #{{ ticket.related_log_id }}{% endif %}</div>
+            </td>
+            <td><span class="badge badge-neutral">{{ ticket.category|ticket_category_label }}</span></td>
+            <td>
+              <span class="badge badge-{% if ticket.status == 'open' %}warning{% elif ticket.status == 'in_progress' %}info{% elif ticket.status == 'resolved' %}success{% else %}neutral{% endif %}">{{ ticket.status|ticket_status_label }}</span>
+              <div class="muted small">优先级：{{ ticket.priority|ticket_priority_label }}</div>
+            </td>
+            <td>
+              {% if ticket.ai_quality %}
+              <span class="badge badge-{% if ticket.ai_quality == 'genuine' %}success{% elif ticket.ai_quality == 'low_effort' %}warning{% elif ticket.ai_quality == 'unclear' %}info{% else %}danger{% endif %}">{{ ticket.ai_quality|ticket_quality_label }}</span>
+              <div class="muted small">{{ (ticket.ai_quality_reason or '')[:70] }}{% if ticket.ai_quality_reason and ticket.ai_quality_reason|length > 70 %}…{% endif %}</div>
+              {% else %}
+              <span class="badge badge-neutral">未研判</span>
+              {% endif %}
+            </td>
+            <td>
+              {% if staff_mode %}<div>{{ ticket.display_name or ticket.username or ('用户 ' ~ ticket.user_id) }}</div>{% endif %}
+              <div class="muted small">{% if ticket.chat_id %}群 {{ ticket.chat_id }}{% else %}未关联群组{% endif %}</div>
+            </td>
+            <td><span class="muted small">{{ ticket.updated_at|dt_short }}</span></td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {{ pager(tickets, prev_url, next_url, '条工单') }}
+    {% else %}
+    <div class="empty">
+      <strong>{% if filters.q or filters.status or filters.category or filters.quality %}没有符合条件的工单{% else %}还没有工单{% endif %}</strong>
+      <span>{% if filters.q or filters.status or filters.category or filters.quality %}尝试清空筛选条件，或新建一张工单。{% else %}遇到误杀、想申请白名单？在上方「新建工单」里提交第一条吧。{% endif %}</span>
+      <a class="btn btn-sm btn-primary" href="#new-ticket">新建工单</a>
+    </div>
+    {% endif %}
+  </section>
+</div>
+{% endblock %}

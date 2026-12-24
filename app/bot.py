@@ -9,11 +9,22 @@ from datetime import datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from telegram import Bot, BotCommand, Chat, ChatPermissions, Message, Update, User
+from telegram import (
+    Bot,
+    BotCommand,
+    Chat,
+    ChatPermissions,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    Update,
+    User,
+)
 from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     ApplicationBuilder,
+    CallbackQueryHandler,
     ChatJoinRequestHandler,
     ChatMemberHandler,
     CommandHandler,
@@ -23,11 +34,28 @@ from telegram.ext import (
 )
 
 from .admin_actions import AdminActionError, release_account, restore_log_entry
-from .ai import AIError, AIJudge, AIResult, CATEGORY_LABELS, JudgeOutcome
+from .ai import (
+    AIError,
+    AIJudge,
+    AIResult,
+    CATEGORY_LABELS,
+    JudgeOutcome,
+    TICKET_QUALITY_LABELS,
+)
 from .config import EnvConfig
 from .normalize import normalize_text
 from .prefilter import PrefilterResult, evaluate_prefilter
 from .repository import Database
+from .ticket_alerts import alert_ticket
+from .tickets import (
+    DELEGATE_PERMISSIONS,
+    PERMISSION_LABELS,
+    TICKET_CATEGORY_LABELS,
+    TICKET_PRIORITY_LABELS,
+    TICKET_STATUS_LABELS,
+    assess_ticket_with_ai,
+    parse_permissions,
+)
 from .utils import day_key, load_tz, parse_ts, to_iso, truncate, utcnow
 
 logger = logging.getLogger(__name__)
@@ -36,6 +64,12 @@ ADMIN_CACHE_TTL = 300.0
 ALLOWED_GROUP_TYPES = {"group", "supergroup"}
 FORWARD_SOURCES = {"channel", "forward"}
 MODEL_SOURCES = {"text", "image", "text+image", "profile_bio", "profile_avatar"}
+PANEL_TOGGLES = (
+    ("ai_enabled", "AI 审核"),
+    ("prefilter_enabled", "本地预过滤"),
+    ("profile_check_enabled", "资料检查"),
+)
+IMAGE_MODE_LABELS = {"off": "关闭", "suspicious": "仅可疑", "all": "全部"}
 
 
 @dataclass
@@ -46,6 +80,7 @@ class Runtime:
     tz: ZoneInfo
     admin_cache: dict[tuple[int, int], tuple[bool, float]] = field(default_factory=dict)
     warned_no_vision: bool = False
+    _alert_tasks: set[asyncio.Task[Any]] = field(default_factory=set)
 
 
 @dataclass
@@ -78,6 +113,134 @@ def _actor_label(update: Update) -> str:
 
 def _error_text(exc: BaseException) -> str:
     return truncate(str(exc) or type(exc).__name__, 300)
+
+
+async def _send_admin_alert(
+    context: ContextTypes.DEFAULT_TYPE,
+    runtime: Runtime,
+    *,
+    chat_id: int,
+    settings: dict[str, Any],
+    title: str,
+    log_id: int | None = None,
+    details: list[str],
+) -> None:
+    """Best-effort Telegram notification; alert failures never undo moderation."""
+    if not runtime.env.alert_chat_ids:
+        return
+    try:
+        merged = {**settings, **runtime.repo.get_settings(chat_id=int(chat_id))}
+        if not merged.get("alert_enabled", True):
+            return
+    except Exception:
+        logger.exception("alert settings read failed chat=%s", chat_id)
+        return
+    lines = [f"AdGuard · {title}", *details]
+    if log_id is not None:
+        lines.append(f"日志 #{log_id}")
+    text = truncate("\n".join(lines), 1200)
+    delivered = 0
+    for recipient in runtime.env.alert_chat_ids:
+        try:
+            await context.bot.send_message(chat_id=recipient, text=text)
+            delivered += 1
+        except TelegramError as exc:
+            logger.warning("admin alert failed recipient=%s: %s", recipient, _error_text(exc))
+        except Exception:
+            logger.exception("admin alert failed recipient=%s", recipient)
+    if delivered:
+        local_day = day_key(utcnow(), runtime.tz)
+        try:
+            runtime.repo.bump_metric(local_day, int(chat_id), "alerts_sent", delivered)
+        except Exception:
+            logger.exception("alert metric failed chat=%s", chat_id)
+
+
+_PUNISHMENT_ALERT_LABELS = {
+    "mute": "已禁言", "ban": "已封禁", "ban_channel": "已封禁频道身份",
+    "decline_join": "已拒绝入群", "delete_only": "仅删除消息",
+}
+
+
+async def _alert_moderation_result(
+    context: ContextTypes.DEFAULT_TYPE,
+    runtime: Runtime,
+    *,
+    chat: Chat,
+    actor: Actor,
+    settings: dict[str, Any],
+    log_id: int,
+    reason: str,
+    punishment: str,
+    fields: dict[str, Any],
+    score: float | None = None,
+    category: str | None = None,
+    now: datetime | None = None,
+    join_profile: bool = False,
+) -> None:
+    if not runtime.env.alert_chat_ids:
+        return
+    title = "入群资料广告" if join_profile else "广告命中"
+    details = [f"群：{chat.title or chat.id}（{chat.id}）"]
+    if actor.id != int(chat.id):
+        details.append(f"账号：{actor.display_name}（{actor.id}）")
+        if actor.username:
+            details.append(f"用户名：@{actor.username}")
+    if score is not None:
+        details.append(f"分数：{score:.2f}" + (f" · 分类：{category}" if category else ""))
+    if reason:
+        details.append(f"原因：{truncate(reason, 180)}")
+    if fields.get("delete_ok"):
+        details.append("消息：已删除")
+    elif fields.get("delete_error"):
+        details.append(f"删除失败：{truncate(str(fields['delete_error']), 140)}")
+    if not join_profile:
+        label = _PUNISHMENT_ALERT_LABELS.get(punishment, punishment)
+        if fields.get("punishment_ok"):
+            details.append(f"处置：{label}")
+        elif fields.get("punishment_error"):
+            details.append(f"处置失败（{label}）：{truncate(str(fields['punishment_error']), 140)}")
+    await _send_admin_alert(
+        context, runtime, chat_id=int(chat.id), settings=settings,
+        title=title, log_id=log_id, details=details,
+    )
+
+
+def _alert_ai_failure(
+    context: ContextTypes.DEFAULT_TYPE,
+    runtime: Runtime,
+    *,
+    chat_id: int,
+    settings: dict[str, Any],
+    kind: str,
+    exc: BaseException,
+) -> None:
+    if not runtime.env.alert_chat_ids:
+        return
+    label = "视觉模型" if kind == "vision" else "文本模型"
+    details = [
+        f"群：{chat_id}",
+        f"{label}调用失败：{_error_text(exc)}",
+        "本次失败不会删除消息，请检查 AI 供应商、路由配置与余额。",
+    ]
+    # The caller records ai_failures; sending must not block the message pipeline.
+    # Strong refs keep fire-and-forget tasks alive; drop them on completion.
+    async def send() -> None:
+        try:
+            await _send_admin_alert(
+                context, runtime, chat_id=int(chat_id), settings=settings,
+                title="模型调用失败", details=details,
+            )
+        except Exception:
+            logger.exception("ai failure alert task failed chat=%s", chat_id)
+    try:
+        task = asyncio.create_task(send())
+    except RuntimeError:
+        # No running loop (e.g. a synchronous unit harness): log only.
+        logger.info("AI failure alert skipped without running loop")
+        return
+    runtime._alert_tasks.add(task)
+    task.add_done_callback(runtime._alert_tasks.discard)
 
 
 def _muted_permissions() -> ChatPermissions:
@@ -155,6 +318,17 @@ def _is_new_member(member: dict[str, Any] | None, settings: dict[str, Any], now:
     return by_time or by_count
 
 
+def _vision_available(runtime: Runtime, settings: dict[str, Any]) -> bool:
+    checker = getattr(runtime.ai, "vision_available", None)
+    if callable(checker):
+        try:
+            return bool(checker(settings))
+        except Exception:
+            logger.exception("failed to check vision route availability")
+            return False
+    return bool(runtime.env.vision_configured)
+
+
 async def _admin_status(
     bot: Bot,
     runtime: Runtime,
@@ -206,6 +380,15 @@ async def _require_admin(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 async def _safe_reply(message: Message, text: str) -> None:
     try:
         await message.reply_text(text)
+    except TelegramError as exc:
+        logger.warning("failed to send reply: %s", truncate(str(exc), 150))
+
+
+async def _safe_reply_markup(
+    message: Message, text: str, reply_markup: InlineKeyboardMarkup | None = None
+) -> None:
+    try:
+        await message.reply_text(text, reply_markup=reply_markup)
     except TelegramError as exc:
         logger.warning("failed to send reply: %s", truncate(str(exc), 150))
 
@@ -309,7 +492,7 @@ async def cmd_unban(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _safe_reply(message, "用法：/unban [用户ID或@username] [加白天数] [原因]；或回复目标消息后发送 /unban。")
         return
     runtime = _runtime(context)
-    settings = runtime.repo.get_settings()
+    settings = runtime.repo.get_settings(chat_id=int(chat.id))
     days, reason = _extract_days(rest, int(settings.get("appeal_whitelist_days", 7)))
     if not reason:
         reason = f"管理员 {_actor_label(update)} 解封"
@@ -449,8 +632,596 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "/unban [ID/@用户|回复] [加白天数] [原因] — 解封、解除禁言、清 strikes 与账号池，并临时加白\n"
         "/whitelist [ID/@用户|回复] [天数|0=永久] [原因] — 加入本群白名单\n"
         "/restore <日志ID> — 误杀恢复：重发消息、回滚计数、回喂误杀样本\n"
-        "/stats — 本群今日与近 7 日统计",
+        "/stats — 本群今日与近 7 日统计\n"
+        "/panel — 打开本群设置面板（AI、图片、资料、阈值、模型路线）\n"
+        "/id — 查看当前群 ID（可配合 WebUI 分群授权）\n"
+        "私聊 /login — 获取 WebUI 一次性登录码\n"
+        "/ticket 标题 | 正文 — 提交工单（申诉/误杀/加白等）；/ticket <ID> 查看进度\n"
+        "/tickets — 查看我的工单（管理员可查看授权群组工单）\n"
+        "/reply <工单ID> 内容 — 管理员在 Telegram 回复工单\n"
+        "群主专属：/grant <用户ID> [权限]（省略用户ID即授权自己全部权限）、/revoke <用户ID>、/grants",
     )
+
+
+# ---------------------------------------------------- delegated admins & panel
+def _command_tail(message: Message) -> str:
+    parts = (message.text or "").split(None, 1)
+    return parts[1].strip() if len(parts) > 1 else ""
+
+
+def _parse_permission_args(tokens: list[str]) -> tuple[list[str], list[str]]:
+    raw = " ".join(tokens).replace("，", ",").strip().lower()
+    if not raw:
+        return list(DELEGATE_PERMISSIONS), []
+    requested = [part.strip() for part in raw.split(",") if part.strip()]
+    if "all" in requested or "全部" in requested:
+        return list(DELEGATE_PERMISSIONS), []
+    invalid = [part for part in requested if part not in DELEGATE_PERMISSIONS]
+    valid = sorted({part for part in requested if part in DELEGATE_PERMISSIONS})
+    return valid, invalid
+
+
+def _permissions_text(permissions: list[str]) -> str:
+    return "、".join(PERMISSION_LABELS.get(item, item) for item in permissions)
+
+
+async def _require_owner(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    message = update.effective_message
+    chat = update.effective_chat
+    if message is None or chat is None:
+        return False
+    if message.sender_chat is not None and message.sender_chat.id == chat.id:
+        return True
+    user = update.effective_user
+    if user is None:
+        return False
+    runtime = _runtime(context)
+    if runtime.env.is_super_admin(int(user.id)):
+        return True
+    try:
+        member = await context.bot.get_chat_member(chat.id, user.id)
+    except TelegramError as exc:
+        await _safe_reply(message, f"无法确认群主身份：{_error_text(exc)}")
+        return False
+    if member.status == "creator":
+        return True
+    await _safe_reply(message, "⛔ 只有群主或环境变量配置的超级管理员可以使用此命令。")
+    return False
+
+
+async def cmd_id(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    if message is None or chat is None:
+        return
+    lines: list[str] = []
+    if chat.type in ALLOWED_GROUP_TYPES:
+        lines.append(f"本群 ID：{chat.id}")
+    else:
+        lines.append(f"当前会话 ID：{chat.id}")
+    user = update.effective_user
+    if user is not None:
+        lines.append(f"你的用户 ID：{user.id}")
+    if chat.type in ALLOWED_GROUP_TYPES:
+        lines.append("WebUI 登录码请在私聊 bot 中发送 /login 获取。")
+    await _safe_reply(message, "\n".join(lines))
+
+
+async def cmd_login(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if message is None or chat is None:
+        return
+    if chat.type != "private":
+        await _safe_reply(message, "安全原因，请在私聊 bot 中发送 /login 获取 WebUI 登录码。")
+        return
+    if user is None or user.is_bot:
+        return
+    runtime = _runtime(context)
+    code = runtime.repo.create_login_code(
+        user_id=int(user.id), username=user.username, display_name=_display_user(user)
+    )
+    await _safe_reply(
+        message,
+        f"WebUI 一次性登录码：{code}\n"
+        "5 分钟内有效，仅可使用一次。\n"
+        "打开 WebUI 登录页，切到「Telegram 登录码」，输入上面的 8 位码即可。不要把登录码转发给他人。",
+    )
+
+
+async def cmd_grant(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    if message is None or chat is None or chat.type not in ALLOWED_GROUP_TYPES:
+        if message:
+            await _safe_reply(message, "请在群组内使用 /grant。")
+        return
+    if not await _require_owner(update, context):
+        return
+    runtime = _runtime(context)
+    args = list(context.args or [])
+    user = update.effective_user
+    if not args:
+        if user is None:
+            await _safe_reply(message, "用法：/grant <用户ID> [权限，逗号分隔，默认全部]；群主直接发送 /grant 授权自己。")
+            return
+        target_id = int(user.id)
+        username = user.username
+        display_name = _display_user(user)
+        permissions = list(DELEGATE_PERMISSIONS)
+    else:
+        token = args[0].strip().lstrip("@")
+        if not re.fullmatch(r"\d+", token):
+            await _safe_reply(message, "用法：/grant <数字用户ID> [权限，逗号分隔，默认全部]；群主可省略参数直接授权自己。")
+            return
+        target_id = int(token)
+        permissions, invalid = _parse_permission_args(args[1:])
+        if invalid:
+            await _safe_reply(
+                message, f"未知权限：{', '.join(invalid)}。可用权限：{', '.join(DELEGATE_PERMISSIONS)}，或直接不填表示全部。"
+            )
+            return
+        if not permissions:
+            await _safe_reply(message, "请至少指定一个有效权限，或直接不填表示全部权限。")
+            return
+        username = None
+        display_name = str(target_id)
+        try:
+            member = await context.bot.get_chat_member(chat.id, target_id)
+        except TelegramError:
+            member = None
+        if member is not None and getattr(member, "user", None) is not None:
+            target_user = member.user
+            username = target_user.username
+            display_name = _display_user(target_user)
+    runtime.repo.upsert_group_admin(
+        chat_id=int(chat.id),
+        user_id=target_id,
+        username=username,
+        display_name=display_name,
+        permissions=permissions,
+        created_by=_actor_label(update),
+    )
+    await _safe_reply(
+        message,
+        f"已授权 {display_name}（ID: {target_id}）使用本群 WebUI 管理功能：{_permissions_text(permissions)}。\n"
+        "对方需私聊 bot 发送 /login 获取 WebUI 一次性登录码。",
+    )
+
+
+async def cmd_revoke(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    if message is None or chat is None or chat.type not in ALLOWED_GROUP_TYPES:
+        if message:
+            await _safe_reply(message, "请在群组内使用 /revoke。")
+        return
+    if not await _require_owner(update, context):
+        return
+    args = list(context.args or [])
+    if not args or not re.fullmatch(r"\d+", args[0].strip()):
+        await _safe_reply(message, "用法：/revoke <数字用户ID>")
+        return
+    runtime = _runtime(context)
+    target_id = int(args[0].strip())
+    removed = runtime.repo.delete_group_admin(int(chat.id), target_id, _actor_label(update))
+    await _safe_reply(
+        message,
+        f"已撤销用户 {target_id} 在本群的 WebUI 管理授权。" if removed else "未找到该用户在本群的 WebUI 管理授权。",
+    )
+
+
+async def cmd_grants(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    if message is None or chat is None or chat.type not in ALLOWED_GROUP_TYPES:
+        if message:
+            await _safe_reply(message, "请在群组内使用 /grants。")
+        return
+    if not await _require_owner(update, context):
+        return
+    runtime = _runtime(context)
+    rows = runtime.repo.list_group_admins(chat_id=int(chat.id))
+    if not rows:
+        await _safe_reply(message, "本群尚未授予任何 WebUI 管理权限。群主发送 /grant 可授权自己或他人。")
+        return
+    lines = ["本群已授权的 WebUI 管理员："]
+    for row in rows[:25]:
+        who = row.get("display_name") or row.get("username") or str(row.get("user_id"))
+        permissions = parse_permissions(row.get("permissions"))
+        expiration = f"，到期 {row.get('expires_at')}" if row.get("expires_at") else ""
+        lines.append(f"• {who}（ID: {row.get('user_id')}）— {_permissions_text(permissions)}{expiration}")
+    lines.append("撤销授权：/revoke <用户ID>")
+    await _safe_reply(message, "\n".join(lines)[:3900])
+
+
+def _route_label(repo: Database, route_id: Any, kind: str) -> str:
+    try:
+        wanted = int(route_id or 0)
+    except (TypeError, ValueError):
+        wanted = 0
+    if not wanted:
+        return "自动选择（按优先级 + 环境变量兜底）"
+    for row in repo.list_ai_routes(kind=kind):
+        if int(row["id"]) == wanted:
+            status = "启用" if int(row.get("enabled", 1)) else "停用"
+            return f"#{wanted} {row.get('provider_name') or '供应商'}/{row.get('model')}（{status}）"
+    return f"#{wanted}（已不存在，自动回退）"
+
+
+def _panel_text(chat_id: int, settings: dict[str, Any], repo: Database) -> str:
+    def state(key: str) -> str:
+        return "开" if bool(settings.get(key, True)) else "关"
+
+    image_mode = str(settings.get("image_scan_mode", "suspicious"))
+    lines = [
+        f"⚙️ 本群广告审核设置（群 {chat_id}）",
+        f"AI 审核：{state('ai_enabled')} · 本地预过滤：{state('prefilter_enabled')} · 入群资料检查：{state('profile_check_enabled')}",
+        f"图片识别：{IMAGE_MODE_LABELS.get(image_mode, image_mode)} · 删除阈值：{float(settings.get('threshold', 0.75)):.2f}",
+        f"文本模型：{_route_label(repo, settings.get('text_route_id'), 'text')}",
+        f"视觉模型：{_route_label(repo, settings.get('vision_route_id'), 'vision')}",
+        "",
+        "点击按钮立即生效，改动会写入审计日志；只影响本群。",
+    ]
+    return "\n".join(lines)
+
+
+def _panel_keyboard(chat_id: int, settings: dict[str, Any]) -> InlineKeyboardMarkup:
+    def button(text: str, action: str) -> InlineKeyboardButton:
+        return InlineKeyboardButton(text, callback_data=f"st:{chat_id}:{action}")
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for index in range(0, len(PANEL_TOGGLES), 2):
+        row = []
+        for key, label in PANEL_TOGGLES[index : index + 2]:
+            enabled = bool(settings.get(key, True))
+            row.append(button(f"{'✅' if enabled else '⬜'} {label}", key))
+        rows.append(row)
+    image_mode = str(settings.get("image_scan_mode", "suspicious"))
+    rows.append([button(f"🖼 图片识别：{IMAGE_MODE_LABELS.get(image_mode, image_mode)}", "image_mode")])
+    rows.append(
+        [
+            button("阈值 −0.05", "th_down"),
+            button(f"阈值 {float(settings.get('threshold', 0.75)):.2f}", "noop"),
+            button("阈值 +0.05", "th_up"),
+        ]
+    )
+    rows.append([button("切换文本模型路线", "route_text"), button("切换视觉模型路线", "route_vision")])
+    rows.append([button("恢复全局默认", "reset")])
+    return InlineKeyboardMarkup(rows)
+
+
+async def cmd_panel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not await _require_admin(update, context):
+        return
+    message = update.effective_message
+    chat = update.effective_chat
+    if message is None or chat is None:
+        return
+    runtime = _runtime(context)
+    settings = runtime.repo.get_settings(chat_id=int(chat.id))
+    await _safe_reply_markup(
+        message, _panel_text(int(chat.id), settings, runtime.repo), _panel_keyboard(int(chat.id), settings)
+    )
+
+
+async def on_settings_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    if query is None or not query.data:
+        return
+    parts = query.data.split(":", 2)
+    if len(parts) != 3 or parts[0] != "st":
+        return
+    try:
+        chat_id = int(parts[1])
+    except ValueError:
+        return
+    action = parts[2]
+    chat = update.effective_chat
+    if chat is None or int(chat.id) != chat_id:
+        await query.answer("该设置按钮不属于当前会话。", show_alert=True)
+        return
+    runtime = _runtime(context)
+    allowed = False
+    user = update.effective_user
+    if user is not None:
+        if runtime.env.is_super_admin(int(user.id)):
+            allowed = True
+        else:
+            allowed = await _admin_status(context.bot, runtime, chat_id, int(user.id), force=True) is True
+    if not allowed and query.message is not None:
+        sender_chat = getattr(query.message, "sender_chat", None)
+        if sender_chat is not None and int(sender_chat.id) == chat_id:
+            allowed = True
+    if not allowed:
+        await query.answer("⛔ 只有群管理员可以修改设置。", show_alert=True)
+        return
+    try:
+        settings = runtime.repo.get_settings(chat_id=chat_id)
+        if action == "noop":
+            await query.answer("阈值调整步长为 0.05，范围 0.50–0.99。")
+            return
+        patch: dict[str, Any] | None = None
+        note = "已更新"
+        if action in {key for key, _ in PANEL_TOGGLES}:
+            patch = {action: not bool(settings.get(action, True))}
+        elif action == "image_mode":
+            modes = ["off", "suspicious", "all"]
+            current = str(settings.get("image_scan_mode", "suspicious"))
+            nxt = modes[(modes.index(current) + 1) % len(modes)] if current in modes else "suspicious"
+            patch = {"image_scan_mode": nxt}
+            note = f"图片识别已切换为：{IMAGE_MODE_LABELS[nxt]}"
+        elif action in {"th_down", "th_up"}:
+            current_threshold = float(settings.get("threshold", 0.75))
+            current_threshold += 0.05 if action == "th_up" else -0.05
+            patch = {"threshold": round(max(0.5, min(0.99, current_threshold)), 2)}
+        elif action in {"route_text", "route_vision"}:
+            kind = "text" if action == "route_text" else "vision"
+            key = "text_route_id" if kind == "text" else "vision_route_id"
+            ids = [int(row["id"]) for row in runtime.repo.list_ai_routes(kind=kind)]
+            options = [0, *ids]
+            try:
+                current_route = int(settings.get(key) or 0)
+            except (TypeError, ValueError):
+                current_route = 0
+            nxt = options[(options.index(current_route) + 1) % len(options)] if current_route in options else 0
+            patch = {key: nxt}
+            note = f"{'文本' if kind == 'text' else '视觉'}模型路线：" + (
+                "自动选择" if nxt == 0 else f"#{nxt}"
+            )
+        elif action == "reset":
+            runtime.repo.reset_group_settings(chat_id, _actor_label(update))
+            note = "已恢复全局默认设置"
+        else:
+            await query.answer("未知按钮。", show_alert=True)
+            return
+        if patch is not None:
+            runtime.repo.update_settings(patch, _actor_label(update), chat_id=chat_id)
+        settings = runtime.repo.get_settings(chat_id=chat_id)
+        await query.answer(note)
+        try:
+            await query.edit_message_text(
+                _panel_text(chat_id, settings, runtime.repo), reply_markup=_panel_keyboard(chat_id, settings)
+            )
+        except TelegramError as exc:
+            logger.warning("failed to edit settings panel: %s", truncate(str(exc), 150))
+    except Exception as exc:  # noqa: BLE001 - Telegram callbacks must always be answered
+        logger.exception("settings callback failed")
+        try:
+            await query.answer(f"更新失败：{_error_text(exc)}", show_alert=True)
+        except TelegramError:
+            pass
+
+
+# --------------------------------------------------------------------- tickets
+def _ticket_quality_text(ticket: dict[str, Any]) -> str:
+    quality = str(ticket.get("ai_quality") or "")
+    if not quality:
+        return "未研判"
+    label = TICKET_QUALITY_LABELS.get(quality, quality)
+    score = ticket.get("ai_quality_score")
+    if score is None:
+        return label
+    try:
+        return f"{label}（{float(score):.2f}）"
+    except (TypeError, ValueError):
+        return label
+
+
+async def _can_staff_ticket(
+    context: ContextTypes.DEFAULT_TYPE,
+    runtime: Runtime,
+    ticket: dict[str, Any],
+    user_id: int,
+) -> bool:
+    if runtime.env.is_super_admin(int(user_id)):
+        return True
+    raw_chat_id = ticket.get("chat_id")
+    if raw_chat_id is None:
+        return False
+    chat_id = int(raw_chat_id)
+    grant = runtime.repo.get_group_admin(chat_id, int(user_id))
+    if grant is not None and "tickets" in parse_permissions(grant.get("permissions")):
+        return True
+    return await _admin_status(context.bot, runtime, chat_id, int(user_id)) is True
+
+
+def _ticket_detail_text(
+    ticket: dict[str, Any], messages: list[dict[str, Any]], *, staff: bool
+) -> str:
+    status = str(ticket.get("status") or "")
+    category = str(ticket.get("category") or "")
+    priority = str(ticket.get("priority") or "")
+    lines = [
+        f"🎫 工单 #{ticket.get('id')} · {TICKET_STATUS_LABELS.get(status, status)}",
+        f"标题：{ticket.get('subject')}",
+        f"分类：{TICKET_CATEGORY_LABELS.get(category, category)} · 优先级：{TICKET_PRIORITY_LABELS.get(priority, priority)}",
+        f"用户：{ticket.get('display_name') or ticket.get('username') or ticket.get('user_id')}（ID: {ticket.get('user_id')}）",
+    ]
+    if ticket.get("chat_id"):
+        lines.append(f"相关群：{ticket.get('chat_id')}")
+    if staff:
+        lines.append(f"AI 初筛：{_ticket_quality_text(ticket)}")
+        if ticket.get("ai_quality_reason"):
+            lines.append(f"AI 理由：{ticket.get('ai_quality_reason')}")
+        if ticket.get("ai_suggestion"):
+            lines.append(f"AI 建议：{ticket.get('ai_suggestion')}")
+    lines.extend(["", "正文：", str(ticket.get("body") or "")[:2500]])
+    for msg in messages:
+        author_type = str(msg.get("author_type") or "")
+        prefix = {"user": "👤 用户", "staff": "🛡 管理员", "system": "⚙️ 系统"}.get(author_type, author_type)
+        internal_mark = "（内部备注）" if int(msg.get("is_internal") or 0) else ""
+        lines.append("")
+        lines.append(f"{prefix} {msg.get('author_name') or msg.get('author_id') or ''}{internal_mark}：")
+        lines.append(str(msg.get("body") or "")[:1200])
+    return "\n".join(lines)[:3900]
+
+
+async def cmd_ticket(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if message is None or chat is None or user is None:
+        return
+    runtime = _runtime(context)
+    if chat.type in {"private", "channel"}:
+        await _safe_reply(message, "群内工单需要关联一个已记录的群组；请在当前群提交工单或联系群管理员。")
+        return
+    tail = _command_tail(message)
+    if not tail:
+        await _safe_reply(
+            message,
+            "工单命令：\n"
+            "/ticket 标题 | 正文 — 新建工单（申诉、误杀、加白、Bug、滥用举报等）\n"
+            "/ticket <ID> — 查看工单进度\n"
+            "/ticket reply <ID> 内容 — 追加回复\n"
+            "/tickets — 查看工单列表",
+        )
+        return
+    lower = tail.lower()
+    if lower.startswith("reply "):
+        parts = tail.split(None, 2)
+        if len(parts) < 3 or not parts[1].isdigit():
+            await _safe_reply(message, "用法：/ticket reply <工单ID> 内容")
+            return
+        ticket_id = int(parts[1])
+        ticket = runtime.repo.get_ticket(ticket_id)
+        if ticket is None or int(ticket.get("user_id") or 0) != int(user.id):
+            await _safe_reply(message, "未找到你的工单。")
+            return
+        if ticket.get("status") == "closed":
+            await _safe_reply(message, "该工单已关闭，请新建工单。")
+            return
+        runtime.repo.add_ticket_message(
+            ticket_id,
+            author_type="user",
+            author_id=str(user.id),
+            author_name=_display_user(user),
+            body=parts[2],
+        )
+        await _safe_reply(message, f"已追加到工单 #{ticket_id}。")
+        return
+    if tail.isdigit():
+        ticket = runtime.repo.get_ticket(int(tail))
+        if ticket is None:
+            await _safe_reply(message, "未找到该工单。")
+            return
+        staff = await _can_staff_ticket(context, runtime, ticket, int(user.id))
+        if not staff and int(ticket.get("user_id") or 0) != int(user.id):
+            await _safe_reply(message, "未找到该工单，或你无权查看。")
+            return
+        messages = runtime.repo.list_ticket_messages(int(ticket["id"]), include_internal=staff)
+        await _safe_reply(message, _ticket_detail_text(ticket, messages, staff=staff))
+        return
+    if "|" in tail:
+        subject, body = tail.split("|", 1)
+        subject = subject.strip() or "未命名工单"
+        body = body.strip()
+    else:
+        subject = tail[:60]
+        body = tail
+    if not body:
+        await _safe_reply(message, "请在工单中填写正文，例如：/ticket 加白申请 | 我在群里被误杀，请恢复。")
+        return
+    chat_id_arg = int(chat.id) if chat.type in ALLOWED_GROUP_TYPES else None
+    ticket_settings = runtime.repo.get_settings(chat_id=chat_id_arg)
+    ticket_id = runtime.repo.create_ticket(
+        user_id=int(user.id),
+        username=user.username,
+        display_name=_display_user(user),
+        chat_id=chat_id_arg,
+        subject=subject[:200],
+        body=body[:5000],
+        source="telegram",
+        auto_ai_review=bool(ticket_settings.get("ticket_auto_ai_review", True)),
+    )
+    await _safe_reply(
+        message,
+        f"已创建工单 #{ticket_id}（{subject[:40]}）。\n"
+        f"可在 WebUI 查看进度，或发送 /ticket {ticket_id} 查看。",
+    )
+    quality = ""
+    if ticket_settings.get("ticket_auto_ai_review", True):
+        quality = await assess_ticket_with_ai(runtime.repo, runtime.ai, ticket_id)
+    await alert_ticket(
+        context.bot, runtime.repo, ticket_id=ticket_id, settings=ticket_settings,
+        alert_chat_ids=runtime.env.alert_chat_ids, ai_quality=quality or "",
+    )
+
+
+async def cmd_tickets(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    user = update.effective_user
+    if message is None or user is None:
+        return
+    runtime = _runtime(context)
+    staff = runtime.env.is_super_admin(int(user.id))
+    grants = runtime.repo.get_delegated_admin_for_user(int(user.id))
+    if staff:
+        page = runtime.repo.list_tickets(page=1, page_size=10)
+        scope_note = "全部工单"
+    else:
+        chat_ids = [
+            int(row["chat_id"]) for row in grants if "tickets" in parse_permissions(row.get("permissions"))
+        ]
+        if chat_ids:
+            page = runtime.repo.list_tickets(page=1, page_size=10, chat_ids=chat_ids)
+            scope_note = "我获授权的群组工单"
+            staff = True
+        else:
+            page = runtime.repo.list_tickets(page=1, page_size=10, user_id=int(user.id))
+            scope_note = "我的工单"
+    rows = page["items"]
+    if not rows:
+        await _safe_reply(message, f"{scope_note}：暂无工单。\n发送 /ticket 标题 | 正文 可新建工单。")
+        return
+    lines = [f"{scope_note}（最新 10 条）："]
+    for row in rows:
+        status = str(row.get("status") or "")
+        lines.append(
+            f"#{row.get('id')} [{TICKET_STATUS_LABELS.get(status, status)}] {str(row.get('subject') or '')[:36]}"
+            + (f" · AI：{_ticket_quality_text(row)}" if staff else "")
+        )
+    lines.append("详情：/ticket <ID>；回复：/reply <ID> 内容（管理员）")
+    await _safe_reply(message, "\n".join(lines)[:3900])
+
+
+async def cmd_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    chat = update.effective_chat
+    user = update.effective_user
+    if message is None or chat is None or user is None:
+        return
+    tail = _command_tail(message)
+    parts = tail.split(None, 1)
+    if len(parts) < 2 or not parts[0].isdigit():
+        await _safe_reply(message, "用法：/reply <工单ID> <回复内容>（内部备注在 WebUI 工单页填写）")
+        return
+    runtime = _runtime(context)
+    ticket_id = int(parts[0])
+    ticket = runtime.repo.get_ticket(ticket_id)
+    if ticket is None:
+        await _safe_reply(message, "未找到该工单。")
+        return
+    if not await _can_staff_ticket(context, runtime, ticket, int(user.id)):
+        await _safe_reply(message, "⛔ 你无权回复该工单。")
+        return
+    runtime.repo.add_ticket_message(
+        ticket_id,
+        author_type="staff",
+        author_id=str(user.id),
+        author_name=_display_user(user),
+        body=parts[1],
+    )
+    await _safe_reply(message, f"已回复工单 #{ticket_id}。")
+    try:
+        await context.bot.send_message(
+            chat_id=int(ticket["user_id"]),
+            text=f"🛡 管理员回复了你的工单 #{ticket_id}：\n{parts[1][:3000]}",
+        )
+    except TelegramError:
+        pass
 
 
 # ------------------------------------------------------------------ message handling
@@ -464,7 +1235,7 @@ async def _judge_photo(
     feedback: list[str],
     settings: dict[str, Any],
     now: datetime,
-) -> tuple[AIResult, bool]:
+) -> JudgeOutcome:
     photo = message.photo[-1]
     file = await context.bot.get_file(photo.file_id)
     if file.file_size is not None and file.file_size > runtime.env.vision_max_image_bytes:
@@ -482,7 +1253,7 @@ async def _judge_photo(
         settings=settings,
         now=now,
     )
-    return outcome.result, outcome.cached
+    return outcome
 
 
 async def _execute_actions(
@@ -611,6 +1382,11 @@ async def _handle_pool_hit(
             runtime.repo.bump_metric(local_day, int(chat.id), "muted")
         elif punishment in {"ban", "ban_channel"}:
             runtime.repo.bump_metric(local_day, int(chat.id), "banned")
+    await _alert_moderation_result(
+        context, runtime, chat=chat, actor=actor, settings=settings, log_id=log_id,
+        reason=reason, punishment=punishment, fields=fields,
+        category=hit.get("last_category") or "other", now=now,
+    )
 
 
 async def _handle_detection(
@@ -705,6 +1481,11 @@ async def _handle_detection(
             runtime.repo.bump_metric(local_day, int(chat.id), "muted")
         elif punishment in {"ban", "ban_channel"}:
             runtime.repo.bump_metric(local_day, int(chat.id), "banned")
+    await _alert_moderation_result(
+        context, runtime, chat=chat, actor=actor, settings=settings, log_id=log_id,
+        reason=result.reason, punishment=punishment, fields=fields, score=float(result.score),
+        category=result.category, now=now,
+    )
 
 
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -723,7 +1504,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if message.message_id <= 0:
         return
     runtime = _runtime(context)
-    settings = runtime.repo.get_settings()
+    settings = runtime.repo.get_settings(chat_id=int(chat.id))
     now = utcnow()
     actor_result = _actor_from_message(message)
     if actor_result is None:
@@ -767,7 +1548,11 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         strict = _is_new_member(member, settings, now)
         force = source in FORWARD_SOURCES
         prefilter = evaluate_prefilter(
-            text, strict=strict, force=force, enabled=bool(settings.get("prefilter_enabled", True))
+            text,
+            strict=strict,
+            force=force,
+            enabled=bool(settings.get("prefilter_enabled", True)),
+            custom_rules=runtime.repo.list_custom_rules(int(chat.id), only_enabled=True),
         )
         pool_hit = runtime.repo.pool_hit(actor.id, now)
         if pool_hit is not None:
@@ -778,10 +1563,10 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             return
 
         image_mode = str(settings.get("image_scan_mode", "suspicious"))
-        vision_configured = runtime.env.vision_configured
+        vision_configured = _vision_available(runtime, settings)
         if photo is not None and image_mode != "off" and not vision_configured and not runtime.warned_no_vision:
             runtime.warned_no_vision = True
-            logger.info("image scanning is enabled but AI_VISION_MODEL is not configured; image checks skipped")
+            logger.info("image scanning is enabled but no vision route is configured; image checks skipped")
         photo_scan = bool(
             photo is not None
             and vision_configured
@@ -799,20 +1584,26 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
         if photo_scan:
             try:
-                image_result, image_cached = await _judge_photo(
+                image_outcome = await _judge_photo(
                     message, context, runtime, text=text, strict=strict,
                     feedback=feedback, settings=settings, now=now,
                 )
             except (AIError, TelegramError) as exc:
                 logger.warning("vision judge failed: %s", _error_text(exc))
                 runtime.repo.bump_metric(local_day, int(chat.id), "ai_failures")
+                _alert_ai_failure(
+                    context, runtime, chat_id=int(chat.id), settings=settings,
+                    kind="vision", exc=exc,
+                )
             else:
                 image_checked = True
-                runtime.repo.bump_metric(local_day, int(chat.id), "cache_hits" if image_cached else "model_calls")
-                if image_result.is_ad and image_result.score >= float(settings["threshold"]):
-                    chosen = JudgeOutcome(image_result, image_cached)
+                runtime.repo.bump_metric(
+                    local_day, int(chat.id), "cache_hits" if image_outcome.cached else "model_calls"
+                )
+                if image_outcome.result.is_ad and image_outcome.result.score >= float(settings["threshold"]):
+                    chosen = image_outcome
                     chosen_source = "image"
-                    chosen_model = runtime.env.vision_model
+                    chosen_model = image_outcome.model or ""
 
         if (
             chosen is None
@@ -828,6 +1619,10 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
             except AIError as exc:
                 logger.warning("text judge failed: %s", _error_text(exc))
                 runtime.repo.bump_metric(local_day, int(chat.id), "ai_failures")
+                _alert_ai_failure(
+                    context, runtime, chat_id=int(chat.id), settings=settings,
+                    kind="text", exc=exc,
+                )
             else:
                 runtime.repo.bump_metric(
                     local_day, int(chat.id), "cache_hits" if text_outcome.cached else "model_calls"
@@ -835,7 +1630,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 if text_outcome.result.is_ad and text_outcome.result.score >= float(settings["threshold"]):
                     chosen = text_outcome
                     chosen_source = "text+image" if image_checked else "text"
-                    chosen_model = runtime.env.ai_model
+                    chosen_model = text_outcome.model or ""
 
         if chosen is None:
             return
@@ -869,7 +1664,7 @@ async def on_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if user.is_bot:
         return
     runtime = _runtime(context)
-    settings = runtime.repo.get_settings()
+    settings = runtime.repo.get_settings(chat_id=int(chat.id))
     now = utcnow()
     runtime.repo.record_member_join(
         chat_id=int(chat.id), chat_title=chat.title, chat_username=chat.username,
@@ -946,6 +1741,11 @@ async def _handle_join_profile_detection(
     )
     local_day = day_key(now, runtime.tz)
     runtime.repo.bump_metric(local_day, int(chat.id), "ads_detected")
+    await _alert_moderation_result(
+        context, runtime, chat=chat, actor=actor, settings=settings, log_id=log_id,
+        reason=result.reason, punishment="decline_join", fields=fields,
+        score=float(result.score), category=result.category, now=now, join_profile=True,
+    )
 
 
 async def on_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -959,7 +1759,7 @@ async def on_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     if user.is_bot:
         return
     runtime = _runtime(context)
-    settings = runtime.repo.get_settings()
+    settings = runtime.repo.get_settings(chat_id=int(chat.id))
     now = utcnow()
     runtime.repo.register_group(int(chat.id), chat.title, chat.username, now=now)
     if runtime.repo.is_whitelisted(int(chat.id), int(user.id), now):
@@ -979,7 +1779,11 @@ async def on_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     local_day = day_key(now, runtime.tz)
     if bio.strip():
         prefilter = evaluate_prefilter(
-            bio, strict=True, force=False, enabled=bool(settings.get("prefilter_enabled", True))
+            bio,
+            strict=True,
+            force=False,
+            enabled=bool(settings.get("prefilter_enabled", True)),
+            custom_rules=runtime.repo.list_custom_rules(int(chat.id), only_enabled=True),
         )
         if prefilter.suspicious:
             try:
@@ -989,6 +1793,10 @@ async def on_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             except AIError as exc:
                 logger.warning("join request bio judge failed: %s", _error_text(exc))
                 runtime.repo.bump_metric(local_day, int(chat.id), "ai_failures")
+                _alert_ai_failure(
+                    context, runtime, chat_id=int(chat.id), settings=settings,
+                    kind="text", exc=exc,
+                )
             else:
                 runtime.repo.bump_metric(
                     local_day, int(chat.id), "cache_hits" if outcome.cached else "model_calls"
@@ -996,13 +1804,13 @@ async def on_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 if outcome.result.is_ad and outcome.result.score >= float(settings["threshold"]):
                     await _handle_join_profile_detection(
                         context, runtime, chat=chat, user=user, source="profile_bio", text=bio,
-                        media_file_id=None, outcome=outcome, model=runtime.env.ai_model,
+                        media_file_id=None, outcome=outcome, model=outcome.model or "",
                         settings=settings, now=now,
                     )
                     return
     if (
         settings.get("image_scan_mode", "suspicious") != "off"
-        and runtime.env.vision_configured
+        and _vision_available(runtime, settings)
     ):
         try:
             photos = await context.bot.get_user_profile_photos(user.id, limit=1)
@@ -1026,6 +1834,10 @@ async def on_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             except (AIError, TelegramError) as exc:
                 logger.warning("profile avatar judge failed: %s", _error_text(exc))
                 runtime.repo.bump_metric(local_day, int(chat.id), "ai_failures")
+                _alert_ai_failure(
+                    context, runtime, chat_id=int(chat.id), settings=settings,
+                    kind="vision", exc=exc,
+                )
             else:
                 runtime.repo.bump_metric(
                     local_day, int(chat.id), "cache_hits" if outcome.cached else "model_calls"
@@ -1034,7 +1846,7 @@ async def on_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                     await _handle_join_profile_detection(
                         context, runtime, chat=chat, user=user, source="profile_avatar",
                         text=f"[头像广告] {bio}".strip(), media_file_id=largest.file_id,
-                        outcome=outcome, model=runtime.env.vision_model, settings=settings, now=now,
+                        outcome=outcome, model=outcome.model or "", settings=settings, now=now,
                     )
 
 
@@ -1067,7 +1879,16 @@ async def _post_init(application: Application) -> None:
                 BotCommand("whitelist", "管理员：加入本群白名单"),
                 BotCommand("restore", "管理员：误杀恢复（参数为日志ID）"),
                 BotCommand("stats", "管理员：本群统计"),
-                BotCommand("help", "查看管理员命令说明"),
+                BotCommand("panel", "管理员：本群设置面板"),
+                BotCommand("id", "查看群组/用户 ID"),
+                BotCommand("login", "私聊获取 WebUI 一次性登录码"),
+                BotCommand("grant", "群主：授予 WebUI 管理权限"),
+                BotCommand("revoke", "群主：撤销 WebUI 管理权限"),
+                BotCommand("grants", "群主：查看 WebUI 管理授权"),
+                BotCommand("ticket", "提交或查看工单"),
+                BotCommand("tickets", "查看工单列表"),
+                BotCommand("reply", "管理员：回复工单"),
+                BotCommand("help", "查看命令说明"),
             ]
         )
     except TelegramError as exc:
@@ -1076,6 +1897,13 @@ async def _post_init(application: Application) -> None:
 
 async def _post_shutdown(application: Application) -> None:
     runtime: Runtime | None = application.bot_data.get("runtime")
+    pending = list(runtime._alert_tasks) if runtime else []
+    if pending:
+        _done, still_running = await asyncio.wait(pending, timeout=3)
+        for task in still_running:
+            task.cancel()
+        if still_running:
+            await asyncio.gather(*still_running, return_exceptions=True)
     task = getattr(runtime, "cleanup_task", None) if runtime else None
     if task is not None:
         task.cancel()
@@ -1111,6 +1939,16 @@ def build_application(env: EnvConfig, runtime: Runtime | None = None) -> Applica
     application.add_handler(CommandHandler("stats", cmd_stats))
     application.add_handler(CommandHandler("restore", cmd_restore))
     application.add_handler(CommandHandler("help", cmd_help))
+    application.add_handler(CommandHandler("id", cmd_id))
+    application.add_handler(CommandHandler("login", cmd_login))
+    application.add_handler(CommandHandler("panel", cmd_panel))
+    application.add_handler(CommandHandler("grant", cmd_grant))
+    application.add_handler(CommandHandler("revoke", cmd_revoke))
+    application.add_handler(CommandHandler("grants", cmd_grants))
+    application.add_handler(CommandHandler("ticket", cmd_ticket))
+    application.add_handler(CommandHandler("tickets", cmd_tickets))
+    application.add_handler(CommandHandler("reply", cmd_reply))
+    application.add_handler(CallbackQueryHandler(on_settings_callback, pattern=r"^st:-?\d+:"))
     application.add_handler(ChatMemberHandler(on_chat_member, ChatMemberHandler.CHAT_MEMBER))
     application.add_handler(ChatJoinRequestHandler(on_join_request))
     application.add_handler(
@@ -1148,6 +1986,28 @@ def main() -> None:
         logger.exception("startup cleanup failed")
     application = build_application(env, runtime)
     logger.info("starting adguard bot (model=%s, vision=%s)", env.ai_model, env.vision_model or "disabled")
+    if env.alert_chat_ids:
+        try:
+            from .webui import create_app
+            import uvicorn
+            import asyncio
+            async def run_services() -> None:
+                await application.initialize()
+                await application.start()
+                await application.updater.start_polling(allowed_updates=Update.ALL_TYPES)
+                webui = create_app(env)
+                webui.state.repo = runtime.repo
+                webui.state.notify_bot = application.bot
+                config = uvicorn.Config(webui, host=env.webui_host, port=env.webui_port, log_level=env.log_level.lower())
+                server = uvicorn.Server(config)
+                await server.serve()
+                await application.updater.stop()
+                await application.stop()
+                await application.shutdown()
+            asyncio.run(run_services())
+            return
+        except (ImportError, OSError, RuntimeError):
+            logger.exception("integrated WebUI unavailable; keeping Telegram polling")
     application.run_polling(allowed_updates=Update.ALL_TYPES)
 
 

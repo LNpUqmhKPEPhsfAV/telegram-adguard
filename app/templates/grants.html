@@ -1,0 +1,125 @@
+{% extends "base.html" %}
+{% block title %}群组授权{% endblock %}
+{% block page_title %}群组授权{% endblock %}
+
+{% block content %}
+<div class="page-stack">
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>把管理权限分配给群主 / 群管理员</h2>
+        <p class="card-sub">被授权者私聊 bot 发送 <code>/login</code> 获取 5 分钟有效的一次性登录码，再在 WebUI 登录页输入即可。授权只覆盖指定群组和指定权限，普通群成员只能提交并查看自己的工单。</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>生效中的授权</h2>
+        <p class="card-sub">共 {{ grants|length }} 条 · 过期后不再生效，可在此撤销</p>
+      </div>
+    </div>
+    {% if grants %}
+    <div class="table-wrap">
+      <table class="data grants-table">
+        <thead>
+          <tr><th>群组</th><th>用户</th><th>权限</th><th>有效期</th><th>操作</th></tr>
+        </thead>
+        <tbody>
+          {% for grant in grants %}
+          <tr>
+            <td><strong>{{ grant.group_title }}</strong><div class="muted small">{{ grant.chat_id }}</div></td>
+            <td>
+              <strong>{{ grant.display_name or grant.username or ('用户 ' ~ grant.user_id) }}</strong>
+              <div class="muted small">{% if grant.username %}@{{ grant.username }} · {% endif %}ID {{ grant.user_id }}</div>
+            </td>
+            <td>
+              {% for permission in grant.permissions_list %}
+              <span class="badge badge-neutral" title="{{ permission }}">{{ permission|permission_label }}</span>
+              {% endfor %}
+            </td>
+            <td>
+              {% if grant.expired %}<span class="badge badge-danger">已过期</span>
+              {% elif grant.expires_at %}<span class="badge badge-warning">至 {{ grant.expires_at|dt_short }}</span>
+              {% else %}<span class="badge badge-success">永久</span>{% endif %}
+              <div class="muted small">授权人 {{ grant.created_by or '—' }}</div>
+            </td>
+            <td>
+              <form method="post" action="/grants/revoke" data-confirm="确认撤销该用户在这个群组的全部权限？">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="chat_id" value="{{ grant.chat_id }}">
+                <input type="hidden" name="user_id" value="{{ grant.user_id }}">
+                <button class="btn btn-sm btn-danger" type="submit">撤销授权</button>
+              </form>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+    {% else %}
+    <div class="empty">
+      <strong>还没有委托管理员</strong>
+      <span>在下方填写群组和 Telegram 用户 ID，选择要授予的权限即可。用户需要先通过 bot 私聊获取登录码。</span>
+    </div>
+    {% endif %}
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>新增 / 更新授权</h2>
+        <p class="card-sub">同一个用户在同一群组再次授权会覆盖权限和有效期。</p>
+      </div>
+    </div>
+    <div class="card-body">
+      <form method="post" action="/grants/add" class="form-grid">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="field">
+          <label for="grant-chat">群组</label>
+          <select id="grant-chat" name="chat_id" required>
+            <option value="">请选择</option>
+            {% for group in groups %}
+            <option value="{{ group.chat_id }}">{{ group.title or ('群 ' ~ group.chat_id) }}（{{ group.chat_id }}）</option>
+            {% endfor %}
+          </select>
+          {% if not groups %}<span class="hint">暂无群组记录：先让 bot 进群并产生一条消息或入群事件。</span>{% endif %}
+        </div>
+        <div class="field">
+          <label for="grant-user-id">Telegram 用户 ID</label>
+          <input id="grant-user-id" name="user_id" type="number" step="1" min="1" placeholder="例如 123456789" required>
+          <span class="hint">可让对方私聊 bot 发送 <code>/id</code> 查看自己的数字 ID。</span>
+        </div>
+        <div class="field">
+          <label for="grant-username">用户名（可选）</label>
+          <input id="grant-username" name="username" type="text" maxlength="64" placeholder="不带 @">
+        </div>
+        <div class="field">
+          <label for="grant-display-name">显示名称（可选）</label>
+          <input id="grant-display-name" name="display_name" type="text" maxlength="120" placeholder="用于 WebUI 显示">
+        </div>
+        <div class="field">
+          <label for="grant-days">有效天数</label>
+          <input id="grant-days" name="days" type="number" min="0" max="3650" step="1" value="30">
+          <span class="hint">0 表示永久有效。</span>
+        </div>
+        <div class="field field-wide">
+          <span class="field-label">权限</span>
+          <div class="check-grid">
+            {% for permission in all_permissions %}
+            <label class="check-item" for="grant-perm-{{ permission }}">
+              <input id="grant-perm-{{ permission }}" type="checkbox" name="permissions" value="{{ permission }}">
+              <span><strong>{{ permission }}</strong><small>{{ permission_labels[permission] }}</small></span>
+            </label>
+            {% endfor %}
+          </div>
+        </div>
+        <div class="field field-wide">
+          <button class="btn btn-primary" type="submit">保存授权</button>
+        </div>
+      </form>
+    </div>
+  </section>
+</div>
+{% endblock %}

@@ -148,13 +148,16 @@
               {% if log.restored_at %}
               <span class="badge badge-success">已恢复</span>
               <div class="muted small">{{ log.restored_at|dt_short }}<br>{{ log.restored_by or '—' }}</div>
-              {% else %}
+              {% elif is_super or 'restore' in permissions %}
               <span class="badge badge-danger">未恢复</span>
               <form method="post" action="/logs/{{ log.id }}/restore" class="restore-form" data-confirm="确认把日志 #{{ log.id }} 标记为误杀并恢复？将撤回处罚（拒绝入群除外）、重发原消息并回喂样本库。">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="next" value="{{ restore_next }}">
                 <button type="submit" class="btn btn-sm btn-primary">一键恢复</button>
               </form>
+              {% else %}
+              <span class="badge badge-danger">未恢复</span>
+              <div class="muted small">无恢复权限</div>
               {% endif %}
             </td>
           </tr>
