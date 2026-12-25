@@ -10,6 +10,8 @@ from typing import Any, Callable
 import uvicorn
 from telegram import Update
 
+from .crypto import secret_hint
+
 logger = logging.getLogger(__name__)
 _BOT_RETRY_SECONDS = 10.0
 
@@ -268,7 +270,13 @@ async def _supervise_bot(
             except Exception as exc:
                 failed = True
                 status.bot_state = "error"
-                status.bot_error = (str(exc) or type(exc).__name__)[:500]
+                error = str(exc) or type(exc).__name__
+                # PTB's InvalidToken message includes the submitted token. Mask
+                # it before saving the status so rotating the token cannot make
+                # an older error reveal the previous credential in the WebUI.
+                if env.bot_token:
+                    error = error.replace(env.bot_token, secret_hint(env.bot_token))
+                status.bot_error = error[:500]
                 logger.exception("Telegram startup failed; waiting for a settings change or retry")
         finally:
             status.ready = False

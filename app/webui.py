@@ -1052,8 +1052,17 @@ def create_app(env: EnvConfig | None = None, *, repo: Database | None = None) ->
         if "ai_base_url" in form:
             base_url = str(form.get("ai_base_url") or "").strip().rstrip("/")
             if base_url:
-                parts = urlsplit(base_url)
-                if parts.scheme not in {"http", "https"} or not parts.netloc or any(ch.isspace() for ch in base_url):
+                try:
+                    parts = urlsplit(base_url)
+                    parts.port  # Also validates the port range.
+                except ValueError:
+                    parts = None
+                if (
+                    parts is None
+                    or parts.scheme not in {"http", "https"}
+                    or not parts.netloc
+                    or any(ch.isspace() for ch in base_url)
+                ):
                     flash(request, "error", "AI_BASE_URL 必须以 http:// 或 https:// 开头，完整示例：https://api.deepseek.com")
                     return RedirectResponse("/connections", status_code=303)
                 if len(base_url) > 500:

@@ -294,6 +294,27 @@ class ConnectionWebUITests(unittest.TestCase):
         self.assertFalse(self.app.state.env.bot_configured)
         self.assertEqual(self.repo.get_service_config()["ai_base_url"], "")
 
+    def test_malformed_url_is_rejected_without_server_error(self) -> None:
+        self._login()
+        token = self._csrf("/connections")
+        response = self.client.post(
+            "/connections",
+            data={
+                "csrf_token": token,
+                "bot_token": "",
+                "ai_api_key": "",
+                "ai_base_url": "http://[",
+                "ai_model": "",
+            },
+            follow_redirects=False,
+        )
+        self.assertEqual(response.status_code, 303)
+        self.assertEqual(response.headers["location"], "/connections")
+        page = self.client.get("/connections")
+        self.assertEqual(page.status_code, 200)
+        self.assertIn("AI_BASE_URL 必须以 http", page.text)
+        self.assertEqual(self.repo.get_service_config()["ai_base_url"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

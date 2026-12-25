@@ -17,6 +17,7 @@ from fastapi.testclient import TestClient
 
 from app.bot import build_application
 from app.config import EnvConfig
+from app.crypto import secret_hint
 from app.repository import Database
 from app.runtime import ServiceStatus, run_managed_services, run_services
 from app.webui import _standalone_app, create_app
@@ -437,6 +438,8 @@ class ManagedBotTests(unittest.IsolatedAsyncioTestCase):
                 await self._wait(lambda: status.bot_state == "error")
                 self.assertFalse(status.ready)
                 self.assertIn("Unauthorized: invalid token", status.bot_error)
+                self.assertIn(secret_hint("333333:bad-token"), status.bot_error)
+                self.assertNotIn("333333:bad-token", status.bot_error)
                 self.assertIn("bot.shutdown", self.apps[0]["calls"])
                 self.assertIsNone(self.web_app.state.notify_bot)
 
