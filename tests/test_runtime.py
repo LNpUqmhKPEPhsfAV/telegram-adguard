@@ -18,7 +18,7 @@ from app.bot import build_application
 from app.config import EnvConfig
 from app.repository import Database
 from app.runtime import ServiceStatus, run_services
-from app.webui import create_app
+from app.webui import _standalone_app, create_app
 
 
 class FakeBot:
@@ -177,6 +177,22 @@ class UnifiedRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("bot.shutdown", self.calls)
         self.assertNotIn("poll.stop", self.calls)
 
+    async def test_partial_initialization_failure_still_shuts_down_bot(self) -> None:
+        class PartialApplication(DummyApplication):
+            async def initialize(self) -> None:
+                await self.updater.initialize()
+                raise RuntimeError("partial initialize")
+
+        application = PartialApplication(self.bot, self.updater)
+        self.assertFalse(application._initialized)
+        with self.assertRaisesRegex(RuntimeError, "partial initialize"):
+            await asyncio.wait_for(
+                run_services(application, self.web_app, host="127.0.0.1", port=self.port), 5
+            )
+        self.assertIn("bot.shutdown", self.calls)
+        self.assertNotIn("app.stop", self.calls)
+        self.assertTrue(self.web_app.state.service_status.stopped)
+
     async def test_webui_bind_failure_stops_polling(self) -> None:
         with closing(socket.socket()) as occupied:
             occupied.bind(("127.0.0.1", self.port))
@@ -246,6 +262,9 @@ class UnifiedRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(client.get("/health").json(), {"status": "ok", "service": "adguard"})
             web_app.state.service_status.stopped = True
             self.assertEqual(client.get("/health").status_code, 503)
+        standalone = _standalone_app(env)
+        with TestClient(standalone, raise_server_exceptions=False) as client:
+            self.assertEqual(client.get("/health").json(), {"status": "ok", "service": "adguard"})
 
     async def test_real_ptb_polling_and_transport_shutdown(self) -> None:
         import httpx

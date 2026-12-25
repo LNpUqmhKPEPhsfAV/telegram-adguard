@@ -1928,8 +1928,8 @@ def build_application(env: EnvConfig, runtime: Runtime | None = None) -> Applica
     application = (
         Application.builder()
         .token(env.bot_token)
-        # Telegram getUpdates long-polls for up to 10 s. Give that request its
-        # own pool so PTB's 5 s read timeout doesn't expire it on quiet groups.
+        # Use a dedicated pool for getUpdates with a longer read budget. PTB
+        # adds the 10 s long-poll timeout to this value when sending the request.
         .get_updates_request(HTTPXRequest(read_timeout=10))
         .concurrent_updates(8)
         .post_init(_post_init)

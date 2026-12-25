@@ -1643,12 +1643,19 @@ def create_app(env: EnvConfig | None = None, *, repo: Database | None = None) ->
     return app
 
 
+def _standalone_app(env: EnvConfig) -> FastAPI:
+    """Build the WebUI-only app; run_services is not managing readiness here."""
+    web_app = create_app(env)
+    web_app.state.service_status.ready = True
+    return web_app
+
+
 if __name__ == "__main__":
     import uvicorn
 
     config = EnvConfig.from_env()
     uvicorn.run(
-        create_app(config),
+        _standalone_app(config),
         host=config.webui_host,
         port=config.webui_port,
         log_level=config.log_level.lower(),

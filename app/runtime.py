@@ -71,20 +71,24 @@ async def _rollback(application: Any) -> None:
     if current:
         current.uncancel()
     try:
-        initialized = application._initialized
         try:
             if application.updater and application.updater.running:
-                initialized = True
                 await application.updater.stop()
             if application.running:
                 await application.stop()
                 if getattr(application, "post_stop", None):
                     await application.post_stop(application)
         finally:
-            if initialized:
+            if application._initialized:
                 await application.shutdown()
                 if getattr(application, "post_shutdown", None):
                     await application.post_shutdown(application)
+            elif application.bot is not None:
+                # Bot.initialize opens both HTTP request pools before
+                # Application.initialize marks the application initialized.
+                # Its shutdown would return early in that partial state, so
+                # close the pools directly on the bot.
+                await application.bot.shutdown()
     except Exception:
         logger.exception("Telegram cleanup failed")
 
