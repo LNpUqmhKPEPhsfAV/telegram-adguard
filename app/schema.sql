@@ -313,3 +313,17 @@ CREATE TABLE IF NOT EXISTS ticket_messages (
     is_internal INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_ticket_messages_ticket ON ticket_messages(ticket_id, id);
+
+-- Bootstrap connection secrets saved in WebUI. Encrypted values never leave the DB
+-- in plaintext; hints and audit details contain only a short suffix / field names.
+CREATE TABLE IF NOT EXISTS service_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    bot_token_enc TEXT NOT NULL DEFAULT '',
+    bot_token_hint TEXT NOT NULL DEFAULT '',
+    ai_api_key_enc TEXT NOT NULL DEFAULT '',
+    ai_api_key_hint TEXT NOT NULL DEFAULT '',
+    ai_base_url TEXT NOT NULL DEFAULT '',
+    ai_model TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    updated_by TEXT NOT NULL DEFAULT ''
+);

@@ -5,12 +5,13 @@ import logging
 import signal
 import threading
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 import uvicorn
 from telegram import Update
 
 logger = logging.getLogger(__name__)
+_BOT_RETRY_SECONDS = 10.0
 
 
 @dataclass
@@ -19,6 +20,8 @@ class ServiceStatus:
 
     ready: bool = False
     stopped: bool = False
+    bot_state: str = ""
+    bot_error: str = ""
 
 
 async def _serve(
@@ -206,5 +209,160 @@ async def run_services(
                 # Deliver cancellation, then let Uvicorn close its listener and
                 # lifespan, including when Application.start has partly started.
                 await asyncio.gather(*pending, return_exceptions=True)
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
+
+
+async def _wait_for_reload(reload: asyncio.Event, timeout: float | None) -> bool:
+    """Wait for the WebUI to request a bot restart; True means reload, False timeout."""
+    try:
+        await asyncio.wait_for(reload.wait(), timeout)
+    except TimeoutError:
+        return False
+    reload.clear()
+    return True
+
+
+async def _supervise_bot(
+    web_app: Any,
+    application_factory: Callable[[Any], Any],
+    reload: asyncio.Event,
+    status: ServiceStatus,
+) -> None:
+    """Build and run Telegram from the current WebUI/env config; rebuild on reload."""
+    while True:
+        env = web_app.state.env
+        if not env.bot_configured:
+            status.ready = False
+            status.bot_state = "unconfigured"
+            status.bot_error = ""
+            await reload.wait()
+            reload.clear()
+            continue
+        status.ready = False
+        status.bot_state = "starting"
+        status.bot_error = ""
+        application = None
+        failed = False
+        try:
+            try:
+                application = application_factory(env)
+                web_app.state.notify_bot = application.bot
+                async with asyncio.timeout(30):
+                    await application.initialize()
+                    if application.post_init:
+                        await application.post_init(application)
+                    await application.start()
+                    await application.updater.start_polling(**_polling_config(application))
+                status.ready = True
+                status.bot_state = "running"
+                logger.info("Telegram polling ready (managed by WebUI)")
+                # start_polling() is non-blocking in PTB. Keep the application
+                # alive here until the WebUI asks for a restart or we are shut
+                # down; otherwise the finally block below would immediately
+                # roll back a perfectly healthy bot.
+                await reload.wait()
+                reload.clear()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                failed = True
+                status.bot_state = "error"
+                status.bot_error = (str(exc) or type(exc).__name__)[:500]
+                logger.exception("Telegram startup failed; waiting for a settings change or retry")
+        finally:
+            status.ready = False
+            if application is not None:
+                await _rollback(application)
+            web_app.state.notify_bot = None
+        if failed:
+            # A bad token / network outage is visible on /connections and /health.
+            # Retry periodically, and immediately after the operator saves again.
+            await _wait_for_reload(reload, _BOT_RETRY_SECONDS)
+
+
+async def run_managed_services(
+    web_app: Any,
+    application_factory: Callable[[Any], Any],
+    *,
+    host: str,
+    port: int,
+    log_level: str = "INFO",
+) -> None:
+    """Run WebUI first, then supervise Telegram using the DB-overlaid config.
+
+    The WebUI stays available when BOT_TOKEN is missing or invalid. Saving a new
+    connection config sets ``app.state.bot_reload``; the old bot is rolled back
+    and the new one starts without restarting the container.
+    """
+    loop = asyncio.get_running_loop()
+    stop = asyncio.Event()
+    previous = {}
+    if threading.current_thread() is threading.main_thread():
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous[sig] = signal.signal(sig, lambda *_: loop.call_soon_threadsafe(stop.set))
+    status = web_app.state.service_status
+    if not isinstance(status, ServiceStatus):
+        status = web_app.state.service_status = ServiceStatus()
+    status.ready, status.stopped = False, False
+    status.bot_state, status.bot_error = "starting", ""
+    web_app.state.managed_bot = True
+    reload = asyncio.Event()
+    web_app.state.bot_reload = reload
+    server_ref: dict[str, Any] = {}
+    serve = supervisor = stop_task = None
+    try:
+        serve = asyncio.create_task(
+            _serve(web_app, host=host, port=port, log_level=log_level, server_ref=server_ref),
+            name="webui",
+        )
+        stop_task = asyncio.create_task(stop.wait(), name="stop")
+        supervisor = asyncio.create_task(
+            _supervise_bot(web_app, application_factory, reload, status),
+            name="telegram-supervisor",
+        )
+        while not stop.is_set():
+            done, _ = await asyncio.wait(
+                (serve, stop_task, supervisor), return_when=asyncio.FIRST_COMPLETED
+            )
+            if supervisor in done:
+                supervisor.result()
+                stop.set()
+            if serve in done:
+                serve.result()
+                stop.set()
+        if supervisor.done() and not supervisor.cancelled() and supervisor.exception() is not None:
+            supervisor.result()
+    except asyncio.CancelledError:
+        pass
+    finally:
+        status.ready = False
+        if stop_task is not None:
+            stop_task.cancel()
+        if supervisor is not None and not supervisor.done():
+            supervisor.cancel()
+        if supervisor is not None:
+            await asyncio.gather(supervisor, return_exceptions=True)
+        try:
+            if serve is not None and not serve.done():
+                server = server_ref.get("server")
+                if server is not None:
+                    server.should_exit = True
+                    try:
+                        await asyncio.wait_for(serve, 15)
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception:
+                        logger.exception("WebUI cleanup failed")
+                else:
+                    serve.cancel()
+            pending = [t for t in (serve, stop_task) if t is not None and not t.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+        finally:
+            status.stopped = True
+            status.bot_state = "stopped"
             for sig, handler in previous.items():
                 signal.signal(sig, handler)

@@ -71,7 +71,7 @@ adguard 容器（同一进程，python -m app.service）
 ```bash
 git clone <your-repo> telegram-adguard && cd telegram-adguard
 cp .env.example .env
-# 编辑 .env：至少替换 BOT_TOKEN、AI_API_KEY、WEBUI_PASSWORD、WEBUI_SECRET_KEY
+# 编辑 .env：至少设置 WEBUI_PASSWORD、WEBUI_SECRET_KEY；BOT_TOKEN、AI_API_KEY 可先留空或保留占位符，启动后在 WebUI 填写
 openssl rand -hex 32     # 生成 WEBUI_SECRET_KEY
 ```
 
@@ -79,8 +79,8 @@ openssl rand -hex 32     # 生成 WEBUI_SECRET_KEY
 
 | 变量 | 说明 |
 |---|---|
-| `BOT_TOKEN` | BotFather 的 token |
-| `AI_API_KEY` / `AI_BASE_URL` / `AI_MODEL` | 文本模型密钥、地址、模型名 |
+| `BOT_TOKEN` | BotFather 的 token。可留空或保留占位符，启动后在 WebUI「接口与模型」填写 |
+| `AI_API_KEY` / `AI_BASE_URL` / `AI_MODEL` | 文本模型密钥、地址、模型名。也可在 WebUI「接口与模型」填写，保存后立即用于后续调用 |
 | `AI_TIMEOUT_SECONDS` / `AI_JSON_MODE` | 请求超时；JSON mode 遇 400 会自动去掉 `response_format` 重试一次 |
 | `AI_VISION_MODEL` | 视觉模型名；**留空即关闭图片/头像识别**。`AI_VISION_BASE_URL`、`AI_VISION_API_KEY` 留空时回退到文本模型配置 |
 | `AI_VISION_TIMEOUT_SECONDS` / `VISION_MAX_IMAGE_BYTES` | 视觉超时与图片大小上限 |
@@ -96,12 +96,14 @@ openssl rand -hex 32     # 生成 WEBUI_SECRET_KEY
 | `MUTE_AFTER_STRIKES` / `BAN_AFTER_STRIKES` / `MUTE_MINUTES` | 禁言/封禁阈值与禁言时长 |
 | `NEW_MEMBER_HOURS` / `NEW_MEMBER_MESSAGES` | 新成员观察期：入群前 N 条消息或前 N 小时严查（任一满足） |
 | `POOL_TTL_DAYS` / `APPEAL_WHITELIST_DAYS` | 账号池保留天数；解封时默认加白天数 |
-| `WEBUI_USERNAME` / `WEBUI_PASSWORD` | 后台登录账号密码（必填） |
-| `WEBUI_SECRET_KEY` | 会话签名密钥，至少 16 字符，建议 32 字节随机 hex |
+| `WEBUI_USERNAME` / `WEBUI_PASSWORD` | 后台登录账号密码（必须在 `.env` 设置） |
+| `WEBUI_SECRET_KEY` | 会话签名密钥，至少 16 字符，建议 32 字节随机 hex。也用于加密 WebUI 里保存的 token/API key；设置后不要随意更换 |
 | `WEBUI_SESSION_HOURS` / `WEBUI_COOKIE_SECURE` | 会话时长；HTTPS 反代后设为 `true` |
 | `WEBUI_HOST` / `WEBUI_PORT` / `WEBUI_BIND_PORT` | 容器内监听地址/端口、宿主机回环发布端口（仅 compose） |
 
-> **重要**：`THRESHOLD`、`AI_ENABLED` 等“判定/处置/观察期”环境变量只在**首次启动时**写入数据库默认值。之后请在 WebUI「设置」页修改，**改了 `.env` 不会覆盖已存在的数据库设置**。WebUI 设置保存后从下一条消息起生效。`BOT_TOKEN`、AI 密钥、`DATABASE_PATH` 等基础设施变量仍从环境读取，修改后需重启容器。
+> **重要**：`THRESHOLD`、`AI_ENABLED` 等“判定/处置/观察期”环境变量只在**首次启动时**写入数据库默认值。之后请在 WebUI「设置」页修改，**改了 `.env` 不会覆盖已存在的数据库设置**。WebUI 设置保存后从下一条消息起生效。
+>
+> **密钥也可以在 WebUI 配置**：`BOT_TOKEN`、`AI_API_KEY`、`AI_BASE_URL`、`AI_MODEL` 都可以在登录后的「接口与模型」页填写（超管可见）。首次部署只需先设置 `WEBUI_USERNAME`、`WEBUI_PASSWORD`、`WEBUI_SECRET_KEY` 即可启动；即使 Bot token 尚未填写，WebUI 和登录页也可正常使用。密钥加密后存入 SQLite，页面只显示末 4 位；保存后立即生效，**无需重启容器**，更换 Bot token 时后台会自动重启 Telegram 轮询，失败会在页面显示并每 10 秒重试。WebUI 保存的连接值会覆盖同名环境变量。`DATABASE_PATH`、`WEBUI_*`、`AI_VISION_*` 等其余基础设施变量仍从环境读取，修改后需重启容器。
 
 ### 3. 启动
 
@@ -114,7 +116,7 @@ curl -fsS http://127.0.0.1:8080/health
 ```
 
 - Compose 仅定义一个 `adguard` 服务：同一个镜像和进程运行 Telegram 轮询与 FastAPI，共用命名卷 `adguard_data` 的文件路径；SQLite 开启 WAL。从旧双容器版升级请用上面的 `--remove-orphans`：它会清理旧的 `bot`、`webui` 容器并释放 8080 端口，但不会删除同一个 `telegram-adguard_adguard_data` 卷。**不要加 `-v`**；也可先 `docker compose down`（不带 `-v`）再重新启动，会有短暂停机。
-- WebUI 健康检查：Bot 启动成功且 WebUI 可访问后，`GET /health` 返回 `{"status": "ok", "service": "adguard"}`；仍在启动时返回 `503`。Bot 启动失败或任一服务退出时，进程退出，由 Compose 重启（不要求登录，不暴露敏感信息）。
+- WebUI 健康检查：统一入口会先启动 WebUI 并托管 Bot。`GET /health` 返回 `200` 和当前 Bot 状态（例如 `{"status":"ok","service":"adguard","bot":"running"}`）；缺少 token 时为 `bot: "unconfigured"`，无效 token 时为 `bot: "error"`，此时 WebUI 仍可登录修改配置。服务停止退出时返回 `503`；WebUI 自身启动失败或退出时由 Compose 重启（不要求登录，不暴露敏感信息）。
 - 仅需重新构建：`docker compose up -d --build`；更新代码后同样执行。
 - 停止：`docker compose down`（保留数据卷）。**`docker compose down -v` 会删除数据卷和全部数据，慎用。**
 
@@ -137,6 +139,7 @@ ssh -L 8080:127.0.0.1:8080 user@your-vps
 - **账号池**：查看样本与命中次数；「解封/释放」会尝试在各已知群解除禁言/封禁、清 strikes 与池记录，并按填写的天数加白。
 - **白名单**：按用户/频道 ID 或已知群添加；可设永久或到期时间；白名单只豁免后续消息，不自动解除已有处罚。
 - **设置**：阈值、AI/预过滤开关、图片模式、观察期、缓存、strikes 阈值、禁言分钟、池 TTL、解封加白天数、告警和新工单 AI 初筛；支持默认设置与按群覆盖、恢复继承。
+- **接口与模型**：超管在 WebUI 填写或更换 `BOT_TOKEN`、`AI_API_KEY`、`AI_BASE_URL`、`AI_MODEL`；查看 Bot 运行状态、来源和密钥末 4 位，保存后即时生效，无需编辑 `.env` 或重启容器。
 - **工单**：用户与委托管理员看到工单中心；按状态/分类/质量筛选，创建工单、回复、内部备注、状态流转与按需 AI 初筛。
 - **规则与模拟**：范围（全局或指定群）内的自定义关键词（`|` 分隔）或 Python 正则、风险权重和开关；仅增加预过滤风险分，不直接处罚。模拟页评估，不删除/处罚，也不调用真实模型，用于校准误伤。
 - **AI 路由**：超管添加 OpenAI 兼容供应商，为文本/视觉配置模型名、启用状态、优先级，失败回退到其他已启用路由及环境变量默认配置。Key 使用 `WEBUI_SECRET_KEY` 派生密钥加密入库，页面只显示末 4 位；更换会话密钥后旧供应商 Key 不能解密，需重新录入。请使用独立的加密备份保护数据库和会话密钥。

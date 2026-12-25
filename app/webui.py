@@ -19,12 +19,13 @@ from starlette.middleware.sessions import SessionMiddleware
 
 from .admin_actions import AdminActionError, release_account, restore_log_entry
 from .ai import AIError, AIJudge, CATEGORY_LABELS, TICKET_QUALITY_LABELS
-from .config import EnvConfig
-from .crypto import encrypt_secret
+from .config import EnvConfig, validate_ai_api_key, validate_bot_token
+from .crypto import encrypt_secret, secret_hint
 from .normalize import normalize_text
 from .prefilter import evaluate_prefilter
 from .repository import Database
 from .runtime import ServiceStatus
+from .service_config import connection_state, load_effective_env
 from .settings_schema import SETTING_SPECS, settings_groups
 from .tickets import (
     DELEGATE_PERMISSIONS,
@@ -146,10 +147,11 @@ def _page_url(path: str, page: int, base_qs: str) -> str:
 
 
 def create_app(env: EnvConfig | None = None, *, repo: Database | None = None) -> FastAPI:
-    env = env or EnvConfig.from_env()
-    env.validate_for_web()
+    base_env = env or EnvConfig.from_env()
+    base_env.validate_for_web()
 
-    repo = repo or Database(env.database_path, defaults=env.defaults)
+    repo = repo or Database(base_env.database_path, defaults=base_env.defaults)
+    env = load_effective_env(base_env, repo)
     tz = load_tz(env.timezone)
     app_dir = Path(__file__).resolve().parent
     templates = Jinja2Templates(directory=str(app_dir / "templates"))
@@ -175,6 +177,7 @@ def create_app(env: EnvConfig | None = None, *, repo: Database | None = None) ->
     )
 
     app = FastAPI(title="AdGuard WebUI", docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.base_env = base_env
     app.state.env = env
     app.state.repo = repo
     app.state.service_status = ServiceStatus()
@@ -362,6 +365,14 @@ def create_app(env: EnvConfig | None = None, *, repo: Database | None = None) ->
     # --------------------------------------------------------------------- auth
     @app.get("/health")
     async def health():
+        if getattr(app.state, "managed_bot", False):
+            current = app.state.service_status
+            if current.stopped:
+                return JSONResponse({"status": "stopped"}, status_code=503)
+            # WebUI is alive even when the Bot is unconfigured, retrying or down.
+            return JSONResponse(
+                {"status": "ok", "service": "adguard", "bot": current.bot_state or "starting"}
+            )
         if env.bot_token and (app.state.service_status.stopped or not app.state.service_status.ready):
             status = "stopped" if app.state.service_status.stopped else "starting"
             return JSONResponse({"status": status}, status_code=503)
@@ -657,7 +668,7 @@ def create_app(env: EnvConfig | None = None, *, repo: Database | None = None) ->
         try:
             outcome = await restore_log_entry(
                 repo,
-                env,
+                app.state.env,
                 log_id,
                 actor=actor_name(request),
                 note="WebUI 一键恢复误杀",
@@ -725,7 +736,7 @@ def create_app(env: EnvConfig | None = None, *, repo: Database | None = None) ->
         try:
             outcome = await release_account(
                 repo,
-                env,
+                app.state.env,
                 user_id=user_id,
                 username=username,
                 chat_id=None,
@@ -971,6 +982,110 @@ def create_app(env: EnvConfig | None = None, *, repo: Database | None = None) ->
         flash(request, "success", f"群 {chat_id} 的设置已恢复为全局默认。")
         return RedirectResponse(f"/settings?chat_id={chat_id}", status_code=303)
 
+    # ---------------------------------------------------------------- connections
+    bot_state_labels = {
+        "running": "运行中", "starting": "正在启动", "unconfigured": "等待 BOT_TOKEN",
+        "error": "启动失败，自动重试中", "stopped": "已停止", "idle": "WebUI 独立模式",
+    }
+    bot_state_tones = {
+        "running": "success", "starting": "info", "unconfigured": "warn",
+        "error": "danger", "stopped": "neutral", "idle": "neutral",
+    }
+
+    def connection_context(request: Request) -> dict[str, Any]:
+        saved = repo.get_service_config()
+        current = app.state.env
+        state = connection_state(current, saved)
+        status = app.state.service_status
+        bot_state = status.bot_state or ("running" if status.ready else "idle")
+        bot_error = status.bot_error.replace(current.bot_token, state["bot_hint"] or "••••") if status.bot_error else ""
+        return base_ctx(
+            request,
+            saved=saved,
+            bot_source=state["bot_source"],
+            bot_hint=state["bot_hint"],
+            ai_source=state["ai_source"],
+            ai_hint=state["ai_hint"],
+            bot_state=bot_state,
+            bot_state_label=bot_state_labels.get(bot_state, bot_state),
+            bot_state_tone=bot_state_tones.get(bot_state, "neutral"),
+            bot_error=bot_error,
+            env_bot_hint=secret_hint(base_env.bot_token) if base_env.bot_configured else "",
+            env_ai_hint=secret_hint(base_env.ai_api_key) if base_env.ai_configured else "",
+            effective_ai_base_url=current.ai_base_url,
+            effective_ai_model=current.ai_model,
+            effective_vision_model=current.vision_model,
+            text_ai_ready=bool(current.ai_configured and current.ai_base_url and current.ai_model),
+            vision_ready=current.vision_configured,
+            bot_configured=current.bot_configured,
+        )
+
+    @app.get("/connections", response_class=HTMLResponse)
+    async def connections_page(request: Request):
+        require_super(request)
+        return render(request, "connections.html", **connection_context(request))
+
+    @app.post("/connections")
+    async def connections_save(request: Request):
+        require_super(request)
+        form = await request.form()
+        verify_csrf(request, form.get("csrf_token"))
+        updates: dict[str, str] = {}
+        raw_token = str(form.get("bot_token") or "").strip()
+        if raw_token:
+            try:
+                token = validate_bot_token(raw_token)
+            except ValueError as exc:
+                flash(request, "error", str(exc))
+                return RedirectResponse("/connections", status_code=303)
+            updates.update(bot_token_enc=encrypt_secret(token, base_env.webui_secret_key),
+                           bot_token_hint=secret_hint(token))
+        raw_key = str(form.get("ai_api_key") or "").strip()
+        if raw_key:
+            try:
+                key = validate_ai_api_key(raw_key)
+            except ValueError as exc:
+                flash(request, "error", str(exc))
+                return RedirectResponse("/connections", status_code=303)
+            updates.update(ai_api_key_enc=encrypt_secret(key, base_env.webui_secret_key),
+                           ai_api_key_hint=secret_hint(key))
+        if "ai_base_url" in form:
+            base_url = str(form.get("ai_base_url") or "").strip().rstrip("/")
+            if base_url:
+                parts = urlsplit(base_url)
+                if parts.scheme not in {"http", "https"} or not parts.netloc or any(ch.isspace() for ch in base_url):
+                    flash(request, "error", "AI_BASE_URL 必须以 http:// 或 https:// 开头，完整示例：https://api.deepseek.com")
+                    return RedirectResponse("/connections", status_code=303)
+                if len(base_url) > 500:
+                    flash(request, "error", "AI_BASE_URL 过长（最多 500 字符）")
+                    return RedirectResponse("/connections", status_code=303)
+            updates["ai_base_url"] = base_url
+        if "ai_model" in form:
+            model = str(form.get("ai_model") or "").strip()
+            if len(model) > 200 or any(ch.isspace() for ch in model):
+                flash(request, "error", "AI_MODEL 不能包含空白，且最长 200 字符")
+                return RedirectResponse("/connections", status_code=303)
+            updates["ai_model"] = model
+        if not updates:
+            flash(request, "info", "没有填写新值，连接配置未改变。")
+            return RedirectResponse("/connections", status_code=303)
+        old_env = app.state.env
+        repo.update_service_config(actor_name(request), **updates)
+        new_env = load_effective_env(base_env, repo)
+        app.state.env = new_env
+        runtime = getattr(app.state, "runtime", None)
+        if runtime is not None:
+            runtime.env = new_env
+            runtime.ai.env = new_env
+        reload_event = getattr(app.state, "bot_reload", None)
+        if reload_event is not None and (
+            old_env.bot_token != new_env.bot_token
+            or app.state.service_status.bot_state in {"error", "unconfigured"}
+        ):
+            reload_event.set()
+        flash(request, "success", "连接配置已保存并生效。机器人 token 变化时会在后台自动重启轮询，无需重启容器。")
+        return RedirectResponse("/connections", status_code=303)
+
     # ------------------------------------------------------------------ tickets
     def ticket_staff_mode(request: Request) -> bool:
         return is_super(request) or bool(allowed_chats(request, "tickets"))
@@ -1098,7 +1213,7 @@ def create_app(env: EnvConfig | None = None, *, repo: Database | None = None) ->
         )
         quality = ""
         if auto_review:
-            quality = await assess_ticket_with_ai(repo, AIJudge(env, repo), ticket_id)
+            quality = await assess_ticket_with_ai(repo, AIJudge(app.state.env, repo), ticket_id)
         if getattr(app.state, "notify_bot", None) is not None and ticket_settings.get("alert_enabled", True):
             try:
                 await alert_ticket(app.state.notify_bot, repo, ticket_id=ticket_id,
@@ -1198,7 +1313,7 @@ def create_app(env: EnvConfig | None = None, *, repo: Database | None = None) ->
             raise HTTPException(status_code=403, detail="无权评审该工单")
         form = await request.form()
         verify_csrf(request, form.get("csrf_token"))
-        result = await assess_ticket_with_ai(repo, AIJudge(env, repo), ticket_id)
+        result = await assess_ticket_with_ai(repo, AIJudge(app.state.env, repo), ticket_id)
         if result is None:
             flash(request, "warning", "AI 初筛未完成：没有可用的文本 AI 路由或接口调用失败，请查看服务日志。")
         else:

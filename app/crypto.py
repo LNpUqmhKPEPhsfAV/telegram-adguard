@@ -21,7 +21,7 @@ def decrypt_secret(token: str, secret: str) -> str:
     try:
         return _fernet(secret).decrypt(token.encode("ascii")).decode("utf-8")
     except (InvalidToken, ValueError, TypeError) as exc:
-        raise ValueError("AI API Key 无法解密（WEBUI_SECRET_KEY 是否发生变化？）") from exc
+        raise ValueError("密钥无法解密（WEBUI_SECRET_KEY 是否发生变化？）") from exc
 
 
 def secret_hint(value: str) -> str:

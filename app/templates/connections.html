@@ -1,0 +1,120 @@
+{% extends "base.html" %}
+{% block title %}接口与模型{% endblock %}
+{% block page_title %}接口与模型{% endblock %}
+
+{% block content %}
+<div class="page-stack">
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>Telegram 与默认模型连接</h2>
+        <p class="card-sub">首次部署只需在 <code>.env</code> 配置 WebUI 登录凭据；BOT_TOKEN 和 AI_API_KEY 可留空或保留示例占位符，启动后在这里填写。</p>
+      </div>
+    </div>
+    <div class="card-body">
+      <div class="notice notice-warn">
+        <strong>密钥如何保存</strong>
+        <p><code>BOT_TOKEN</code> 与 <code>AI_API_KEY</code> 加密后写入 SQLite，页面只显示末 4 位。保存后立即生效，<strong>无需重启容器</strong>；更换 BOT_TOKEN 时后台会自动重启 Telegram 轮询。修改 <code>WEBUI_SECRET_KEY</code> 后旧密钥无法解密，需要重新录入。</p>
+      </div>
+      <dl class="meta-grid">
+        <div>
+          <dt>Telegram Bot</dt>
+          <dd>
+            <span class="badge badge-{{ bot_state_tone }}">{{ bot_state_label }}</span>
+            {% if bot_source == 'webui' %}WebUI 已保存{% elif bot_source == 'env' %}环境变量{% else %}未配置{% endif %}
+            {% if bot_hint %}<span class="mono small">{{ bot_hint }}</span>{% endif %}
+          </dd>
+        </div>
+        <div>
+          <dt>默认 AI Key</dt>
+          <dd>
+            {% if ai_source == 'webui' %}WebUI 已保存{% elif ai_source == 'env' %}环境变量{% else %}未配置{% endif %}
+            {% if ai_hint %}<span class="mono small">{{ ai_hint }}</span>{% endif %}
+          </dd>
+        </div>
+        <div>
+          <dt>默认文本模型</dt>
+          <dd>
+            <span class="mono small">{{ effective_ai_model or '—' }}</span>
+            {% if text_ai_ready %}<span class="badge badge-success">已就绪</span>{% else %}<span class="badge badge-warn">待配置</span>{% endif %}
+            <div class="muted small">{{ effective_ai_base_url or '—' }}</div>
+          </dd>
+        </div>
+        <div>
+          <dt>默认视觉模型</dt>
+          <dd>
+            {% if vision_ready %}<span class="mono small">{{ effective_vision_model }}</span> <span class="badge badge-success">已就绪</span>{% else %}<span class="muted">未配置（图片检查暂不可用）</span>{% endif %}
+          </dd>
+        </div>
+      </dl>
+      {% if bot_error %}
+      <div class="notice notice-warn">
+        <strong>Telegram 最近一次启动失败</strong>
+        <p class="mono small">{{ bot_error }}</p>
+        <p>常见原因：token 无效、当前 VPS 访问不了 Telegram API，或已开启反代但没有配置 <code>TELEGRAM_API_BASE_URL</code>。修复后会立即重试，也会每 10 秒自动重试。</p>
+      </div>
+      {% endif %}
+      {% if not bot_configured %}
+      <div class="notice notice-warn">
+        <strong>Bot 尚未启动</strong>
+        <p>WebUI 已可正常登录和保存配置。填写有效的 BOT_TOKEN 并保存后，Bot 会自动启动轮询。</p>
+      </div>
+      {% endif %}
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>填写连接配置</h2>
+        <p class="card-sub">密钥字段留空表示保留当前值；AI_BASE_URL 与 AI_MODEL 留空表示沿用环境变量或默认值。这里的默认连接作为 /ai 路由的回退，已配置且可用的 /ai 路由仍优先。</p>
+      </div>
+    </div>
+    <div class="card-body">
+      <form method="post" action="/connections" class="form-grid" autocomplete="off">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="field field-wide">
+          <label for="connection-bot-token">BOT_TOKEN</label>
+          <input id="connection-bot-token" name="bot_token" type="password" autocomplete="new-password"
+                 spellcheck="false" placeholder="留空保留当前值；例如 123456789:AA...">
+          <span class="hint">从 @BotFather 获取。当前来源：
+            {% if bot_source == 'webui' %}WebUI 已保存（{{ bot_hint }}）{% elif bot_source == 'env' %}环境变量（{{ env_bot_hint }}）{% else %}未配置{% endif %}。
+          </span>
+        </div>
+        <div class="field field-wide">
+          <label for="connection-ai-key">AI_API_KEY</label>
+          <input id="connection-ai-key" name="ai_api_key" type="password" autocomplete="new-password"
+                 spellcheck="false" placeholder="留空保留当前值；例如 sk-...">
+          <span class="hint">当前来源：
+            {% if ai_source == 'webui' %}WebUI 已保存（{{ ai_hint }}）{% elif ai_source == 'env' %}环境变量（{{ env_ai_hint }}）{% else %}未配置{% endif %}。
+            保存后也会在未单独配置 <code>AI_VISION_API_KEY</code> 时用于视觉模型。
+          </span>
+        </div>
+        <div class="field field-wide">
+          <label for="connection-ai-url">AI_BASE_URL（可选）</label>
+          <input id="connection-ai-url" name="ai_base_url" type="url" maxlength="500"
+                 value="{{ saved.ai_base_url or '' }}" placeholder="{{ effective_ai_base_url }}">
+          <span class="hint">OpenAI 兼容接口前缀，系统自动拼接 /chat/completions。当前：<span class="mono">{{ effective_ai_base_url }}</span>。留空沿用环境变量（默认 https://api.deepseek.com）。</span>
+        </div>
+        <div class="field">
+          <label for="connection-ai-model">AI_MODEL（可选）</label>
+          <input id="connection-ai-model" name="ai_model" type="text" maxlength="200"
+                 value="{{ saved.ai_model or '' }}" placeholder="{{ effective_ai_model }}">
+          <span class="hint">留空沿用环境变量（默认 deepseek-chat）。</span>
+        </div>
+        <div class="field">
+          <label>当前生效的视觉模型</label>
+          <div class="hint" style="margin-top:8px">
+            {% if vision_ready %}<span class="mono">{{ effective_vision_model }}</span>{% else %}未配置{% endif %}
+            · 单独设置请用 <code>AI_VISION_MODEL</code> / <code>AI_VISION_API_KEY</code>
+          </div>
+        </div>
+        <div class="field field-wide">
+          <button class="btn btn-primary" type="submit">保存连接配置</button>
+          <span class="hint">WebUI 用户名、密码与签名密钥仍从 <code>.env</code> 的 WEBUI_* 项读取，改后需重启容器。</span>
+        </div>
+      </form>
+    </div>
+  </section>
+</div>
+{% endblock %}

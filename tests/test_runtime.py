@@ -6,6 +6,7 @@ import socket
 import threading
 import unittest
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import mock
@@ -17,7 +18,7 @@ from fastapi.testclient import TestClient
 from app.bot import build_application
 from app.config import EnvConfig
 from app.repository import Database
-from app.runtime import ServiceStatus, run_services
+from app.runtime import ServiceStatus, run_managed_services, run_services
 from app.webui import _standalone_app, create_app
 
 
@@ -319,3 +320,142 @@ class UnifiedRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(application._initialized)
         for req in application.bot._request:
             self.assertTrue(req._client.is_closed)
+
+
+class ManagedBotTests(unittest.IsolatedAsyncioTestCase):
+    """The WebUI-owned supervisor starts/restarts polling from saved config."""
+
+    def setUp(self) -> None:
+        from tests.test_core import build_env
+
+        self.temp = TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.repo = Database(Path(self.temp.name) / "managed.db")
+        self.web_app = FastAPI()
+        self.web_app.state.service_status = ServiceStatus()
+        self.web_app.state.env = replace(
+            build_env(BOT_TOKEN=""),
+            database_path=str(Path(self.temp.name) / "managed.db"),
+        )
+        self.port = UnifiedRuntimeTests._free_port()
+        self.apps: list[dict[str, object]] = []
+
+    def _factory(self, env: EnvConfig) -> DummyApplication:
+        calls: list[str] = []
+        ready = asyncio.Event()
+        bot = FakeBot(calls, ready=ready)
+        updater = FakeUpdater(bot, calls)
+        application = DummyApplication(bot, updater)
+        self.apps.append({
+            "token": env.bot_token, "app": application, "updater": updater,
+            "calls": calls, "ready": ready,
+        })
+        return application
+
+    async def _wait(self, predicate, timeout: float = 5.0) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while not predicate():
+            if loop.time() > deadline:
+                self.fail(f"timed out waiting; apps={len(self.apps)} state={self.web_app.state.service_status}")
+            await asyncio.sleep(0.01)
+
+    async def _cancel(self, task: asyncio.Task) -> None:
+        task.cancel()
+        await asyncio.wait_for(task, 5)
+
+    async def test_missing_token_waits_then_save_starts_bot_and_token_change_restarts_it(self) -> None:
+        status = self.web_app.state.service_status
+        task = asyncio.create_task(run_managed_services(
+            self.web_app, self._factory, host="127.0.0.1", port=self.port,
+        ))
+        try:
+            await self._wait(lambda: status.bot_state == "unconfigured")
+            self.assertFalse(status.ready)
+            self.assertEqual(len(self.apps), 0)
+            self.assertTrue(self.web_app.state.managed_bot)
+            reload_event = self.web_app.state.bot_reload
+            self.assertIsInstance(reload_event, asyncio.Event)
+
+            self.web_app.state.env = replace(self.web_app.state.env, bot_token="111111:first-token")
+            reload_event.set()
+            await self._wait(lambda: status.bot_state == "running" and len(self.apps) == 1)
+            first = self.apps[0]
+            await asyncio.wait_for(first["ready"].wait(), 2)
+            # start_polling is non-blocking. The supervisor must keep this
+            # application alive rather than immediately rolling it back.
+            await asyncio.sleep(0.05)
+            self.assertTrue(status.ready)
+            self.assertTrue(first["app"].running)
+            self.assertTrue(first["app"]._initialized)
+            self.assertTrue(first["updater"].running)
+            self.assertIn("poll.start", first["calls"])
+
+            self.web_app.state.env = replace(self.web_app.state.env, bot_token="222222:second-token")
+            reload_event.set()
+            await self._wait(lambda: status.bot_state == "running" and len(self.apps) == 2)
+            second = self.apps[1]
+            await asyncio.wait_for(second["ready"].wait(), 2)
+            self.assertEqual(first["token"], "111111:first-token")
+            self.assertEqual(second["token"], "222222:second-token")
+            self.assertFalse(first["app"].running)
+            self.assertFalse(first["app"]._initialized)
+            self.assertFalse(first["updater"].running)
+            self.assertIn("poll.stop", first["calls"])
+            self.assertIn("bot.shutdown", first["calls"])
+            self.assertTrue(status.ready)
+            self.assertTrue(second["app"].running)
+            self.assertTrue(second["updater"].running)
+        finally:
+            await self._cancel(task)
+        self.assertTrue(status.stopped)
+        self.assertFalse(status.ready)
+        self.assertEqual(status.bot_state, "stopped")
+        self.assertFalse(self.apps[-1]["app"].running)
+        self.assertFalse(self.apps[-1]["app"]._initialized)
+        self.assertIsNone(self.web_app.state.notify_bot)
+
+    async def test_startup_error_is_visible_retries_and_save_wakes_it_immediately(self) -> None:
+        status = self.web_app.state.service_status
+        self.web_app.state.env = replace(self.web_app.state.env, bot_token="333333:bad-token")
+        factory = self._factory
+
+        def flaky_factory(env: EnvConfig) -> DummyApplication:
+            application = factory(env)
+            if len(self.apps) == 1:
+                async def refuse(**kwargs: object) -> None:
+                    self.apps[0]["calls"].append("poll.refused")
+                    raise RuntimeError("Unauthorized: invalid token 333333:bad-token")
+                application.updater.start_polling = refuse
+            return application
+
+        with mock.patch("app.runtime._BOT_RETRY_SECONDS", 0.2):
+            task = asyncio.create_task(run_managed_services(
+                self.web_app, flaky_factory, host="127.0.0.1", port=self.port,
+            ))
+            try:
+                await self._wait(lambda: status.bot_state == "error")
+                self.assertFalse(status.ready)
+                self.assertIn("Unauthorized: invalid token", status.bot_error)
+                self.assertIn("bot.shutdown", self.apps[0]["calls"])
+                self.assertIsNone(self.web_app.state.notify_bot)
+
+                # The periodic retry tries again without killing the WebUI task.
+                await self._wait(lambda: len(self.apps) >= 2 and status.bot_state == "running")
+                second = self.apps[1]
+                await asyncio.wait_for(second["ready"].wait(), 2)
+                self.assertEqual(second["token"], "333333:bad-token")
+                self.assertEqual(status.bot_error, "")
+
+                # A corrected token saved in the WebUI wakes the supervisor now.
+                self.web_app.state.env = replace(self.web_app.state.env, bot_token="444444:fixed-token")
+                self.web_app.state.bot_reload.set()
+                await self._wait(lambda: len(self.apps) >= 3 and status.bot_state == "running")
+                third = self.apps[2]
+                await asyncio.wait_for(third["ready"].wait(), 2)
+                self.assertEqual(third["token"], "444444:fixed-token")
+                self.assertFalse(second["app"].running)
+                self.assertTrue(third["app"].running)
+            finally:
+                await self._cancel(task)
+        self.assertTrue(status.stopped)

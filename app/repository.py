@@ -93,6 +93,10 @@ class Database:
                     conn.execute(f"ALTER TABLE tickets ADD COLUMN {column} {definition}")
             conn.execute("PRAGMA user_version=1")
             now = to_iso(utcnow())
+            conn.execute(
+                "INSERT OR IGNORE INTO service_config(id, updated_at, updated_by) VALUES(1, ?, ?)",
+                (now, "bootstrap"),
+            )
             for key, spec in SETTING_BY_KEY.items():
                 value = self.defaults.get(key, spec.default)
                 conn.execute(
@@ -185,6 +189,46 @@ class Database:
                 "INSERT INTO audit_log(created_at, actor, action, target, details) VALUES(?, ?, ?, ?, ?)",
                 (to_iso(utcnow()), actor, action, target, details),
             )
+
+    # ----------------------------------------------------------- service config
+    SERVICE_CONFIG_COLUMNS = {
+        "bot_token_enc", "bot_token_hint", "ai_api_key_enc", "ai_api_key_hint",
+        "ai_base_url", "ai_model",
+    }
+
+    def get_service_config(self) -> dict[str, Any]:
+        """Return the single WebUI-managed bootstrap config row (never env values)."""
+        with self._reader() as conn:
+            row = conn.execute("SELECT * FROM service_config WHERE id=1").fetchone()
+        return dict(row) if row else {}
+
+    def update_service_config(self, actor: str, **fields: str) -> dict[str, Any]:
+        """Persist allowed connection fields and write a secret-free audit entry."""
+        unknown = set(fields) - self.SERVICE_CONFIG_COLUMNS
+        if unknown:
+            raise ValueError(f"未知配置字段: {', '.join(sorted(unknown))}")
+        with self._transaction() as conn:
+            row = conn.execute("SELECT * FROM service_config WHERE id=1").fetchone()
+            if row is None:
+                conn.execute(
+                    "INSERT INTO service_config(id, updated_at, updated_by) VALUES(1, '', 'bootstrap')"
+                )
+            now = to_iso(utcnow())
+            if fields:
+                assignments = ", ".join(f"{column}=?" for column in fields)
+                conn.execute(
+                    f"UPDATE service_config SET {assignments}, updated_at=?, updated_by=? WHERE id=1",
+                    (*fields.values(), now, actor),
+                )
+            conn.execute(
+                "INSERT INTO audit_log(created_at, actor, action, target, details) VALUES(?, ?, ?, ?, ?)",
+                (
+                    now, actor, "service_config.update", "connections",
+                    ", ".join(sorted(fields)) or "no changes",
+                ),
+            )
+            updated = conn.execute("SELECT * FROM service_config WHERE id=1").fetchone()
+            return dict(updated) if updated else {}
 
     def recent_audit(self, limit: int = 20) -> list[dict[str, Any]]:
         with self._reader() as conn:

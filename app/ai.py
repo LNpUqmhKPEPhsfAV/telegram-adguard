@@ -329,7 +329,7 @@ class AIJudge:
 
     def _env_route(self, kind: str) -> RouteConfig | None:
         if kind == "text":
-            if not (self.env.ai_api_key and self.env.ai_model and self.env.ai_base_url):
+            if not (self.env.ai_configured and self.env.ai_model and self.env.ai_base_url):
                 return None
             return RouteConfig(
                 cache_name=self.env.ai_model,

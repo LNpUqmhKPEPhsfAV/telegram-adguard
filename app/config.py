@@ -11,6 +11,44 @@ from .settings_schema import SETTING_BY_KEY, default_settings
 from .utils import parse_bool
 
 
+PLACEHOLDER_MARKERS = (
+    "replace_with",
+    "replace-with",
+    "change_me",
+    "change-me",
+    "your_bot",
+    "your token",
+    "你的",
+)
+
+
+def is_placeholder_secret(value: str) -> bool:
+    """Return True for an empty value or the examples shipped in .env.example."""
+    normalized = value.strip().lower()
+    return not normalized or any(marker in normalized for marker in PLACEHOLDER_MARKERS)
+
+
+def validate_bot_token(value: str) -> str:
+    """Validate a token entered in the WebUI and return its trimmed form."""
+    token = value.strip()
+    if is_placeholder_secret(token):
+        raise ValueError("BOT_TOKEN 仍是示例占位符，请填写 BotFather 发放的真实 token")
+    prefix, separator, secret = token.partition(":")
+    if not separator or not prefix.isdigit() or not secret or any(ch.isspace() for ch in token):
+        raise ValueError("BOT_TOKEN 格式不正确（应为 123456789:AA...，来自 @BotFather）")
+    return token
+
+
+def validate_ai_api_key(value: str) -> str:
+    """Validate an API key entered in the WebUI and return its trimmed form."""
+    key = value.strip()
+    if is_placeholder_secret(key):
+        raise ValueError("AI_API_KEY 仍是示例占位符，请填写模型服务商发放的真实 key")
+    if any(ch.isspace() for ch in key):
+        raise ValueError("AI_API_KEY 不能包含空格或换行")
+    return key
+
+
 def _env(name: str, default: str = "") -> str:
     return os.getenv(name, default).strip()
 
@@ -90,7 +128,21 @@ class EnvConfig:
 
     @property
     def vision_configured(self) -> bool:
-        return bool(self.vision_model and self.vision_base_url and self.vision_api_key)
+        return bool(
+            self.vision_model and self.vision_base_url
+            and self.vision_api_key and not is_placeholder_secret(self.vision_api_key)
+        )
+
+    @property
+    def bot_configured(self) -> bool:
+        return bool(
+            self.bot_token and ":" in self.bot_token
+            and not is_placeholder_secret(self.bot_token)
+        )
+
+    @property
+    def ai_configured(self) -> bool:
+        return bool(self.ai_api_key and not is_placeholder_secret(self.ai_api_key))
 
     @classmethod
     def from_env(cls, *, dotenv: bool = True) -> "EnvConfig":
