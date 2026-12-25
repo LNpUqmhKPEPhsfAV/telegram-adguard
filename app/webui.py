@@ -24,6 +24,7 @@ from .crypto import encrypt_secret
 from .normalize import normalize_text
 from .prefilter import evaluate_prefilter
 from .repository import Database
+from .runtime import ServiceStatus
 from .settings_schema import SETTING_SPECS, settings_groups
 from .tickets import (
     DELEGATE_PERMISSIONS,
@@ -144,11 +145,11 @@ def _page_url(path: str, page: int, base_qs: str) -> str:
     return f"{path}?{query}"
 
 
-def create_app(env: EnvConfig | None = None) -> FastAPI:
+def create_app(env: EnvConfig | None = None, *, repo: Database | None = None) -> FastAPI:
     env = env or EnvConfig.from_env()
     env.validate_for_web()
 
-    repo = Database(env.database_path, defaults=env.defaults)
+    repo = repo or Database(env.database_path, defaults=env.defaults)
     tz = load_tz(env.timezone)
     app_dir = Path(__file__).resolve().parent
     templates = Jinja2Templates(directory=str(app_dir / "templates"))
@@ -176,6 +177,7 @@ def create_app(env: EnvConfig | None = None) -> FastAPI:
     app = FastAPI(title="AdGuard WebUI", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.env = env
     app.state.repo = repo
+    app.state.service_status = ServiceStatus()
 
     # ------------------------------------------------------------------ helpers
     def render(request: Request, name: str, *, status_code: int = 200, **context: Any):
@@ -360,7 +362,10 @@ def create_app(env: EnvConfig | None = None) -> FastAPI:
     # --------------------------------------------------------------------- auth
     @app.get("/health")
     async def health():
-        return JSONResponse({"status": "ok", "service": "adguard-webui"})
+        if env.bot_token and (app.state.service_status.stopped or not app.state.service_status.ready):
+            status = "stopped" if app.state.service_status.stopped else "starting"
+            return JSONResponse({"status": status}, status_code=503)
+        return JSONResponse({"status": "ok", "service": "adguard"})
 
     @app.get("/login", response_class=HTMLResponse)
     async def login_page(request: Request):

@@ -23,5 +23,5 @@ USER adguard
 VOLUME ["/app/data"]
 EXPOSE 8080
 
-# Overridden by docker-compose.yml for the webui service.
-CMD ["python", "-m", "app.bot"]
+# Starts the combined bot and WebUI entrypoint.
+CMD ["python", "-m", "app.service"]

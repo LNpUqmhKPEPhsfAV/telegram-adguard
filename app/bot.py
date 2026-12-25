@@ -21,6 +21,7 @@ from telegram import (
     User,
 )
 from telegram.error import TelegramError
+from telegram.request import HTTPXRequest
 from telegram.ext import (
     Application,
     ApplicationBuilder,
@@ -1927,6 +1928,9 @@ def build_application(env: EnvConfig, runtime: Runtime | None = None) -> Applica
     application = (
         Application.builder()
         .token(env.bot_token)
+        # Telegram getUpdates long-polls for up to 10 s. Give that request its
+        # own pool so PTB's 5 s read timeout doesn't expire it on quiet groups.
+        .get_updates_request(HTTPXRequest(read_timeout=10))
         .concurrent_updates(8)
         .post_init(_post_init)
         .post_shutdown(_post_shutdown)
@@ -1966,50 +1970,3 @@ def build_application(env: EnvConfig, runtime: Runtime | None = None) -> Applica
     )
     application.add_error_handler(_on_error)
     return application
-
-
-def main() -> None:
-    env = EnvConfig.from_env()
-    logging.basicConfig(
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        level=getattr(logging, env.log_level, logging.INFO),
-    )
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-    logging.getLogger("httpcore").setLevel(logging.WARNING)
-    env.validate_for_bot()
-    repo = Database(env.database_path, defaults=env.defaults)
-    runtime = Runtime(env=env, repo=repo, ai=AIJudge(env, repo), tz=load_tz(env.timezone))
-    try:
-        removed = runtime.repo.cleanup_expired()
-        logger.info("startup cleanup: %s", removed)
-    except Exception:
-        logger.exception("startup cleanup failed")
-    application = build_application(env, runtime)
-    logger.info("starting adguard bot (model=%s, vision=%s)", env.ai_model, env.vision_model or "disabled")
-    if env.alert_chat_ids:
-        try:
-            from .webui import create_app
-            import uvicorn
-            import asyncio
-            async def run_services() -> None:
-                await application.initialize()
-                await application.start()
-                await application.updater.start_polling(allowed_updates=Update.ALL_TYPES)
-                webui = create_app(env)
-                webui.state.repo = runtime.repo
-                webui.state.notify_bot = application.bot
-                config = uvicorn.Config(webui, host=env.webui_host, port=env.webui_port, log_level=env.log_level.lower())
-                server = uvicorn.Server(config)
-                await server.serve()
-                await application.updater.stop()
-                await application.stop()
-                await application.shutdown()
-            asyncio.run(run_services())
-            return
-        except (ImportError, OSError, RuntimeError):
-            logger.exception("integrated WebUI unavailable; keeping Telegram polling")
-    application.run_polling(allowed_updates=Update.ALL_TYPES)
-
-
-if __name__ == "__main__":
-    main()

@@ -26,7 +26,7 @@
 | 多租户权限 | 超级管理员管理全局与各群；群主授权委托管理员按群与权限操作日志/恢复/设置/规则/白名单/工单；普通 Telegram 用户仅提交、查看和回复自己的工单 |
 | AI 工单 | Telegram 或 WebUI 创建工单、分类/优先级/状态流转、回复、内部备注；管理员选择性 AI 初筛仅辅助定位，不自动审批、降级或改变可见范围；可配置告警通知 |
 | 扩展与审计 | 自定义关键词/正则只参与本地预过滤；模拟页评估而不调用模型或执行处置；管理操作审计页、超级管理员下载 SQLite 在线备份 |
-| 部署 | Docker Compose 双容器共享 SQLite 数据卷；环境变量配置；Nginx HTTPS 反代示例 |
+| 部署 | Docker Compose 单容器同时运行 Bot 与 WebUI，共享 SQLite 数据卷；环境变量配置；Nginx/Caddy HTTPS 反代示例 |
 
 ---
 
@@ -34,23 +34,15 @@
 
 ```text
 Telegram 群
-   │  long polling
-   ▼
-bot 容器 (python-telegram-bot)
-   ├─ 本地预过滤 / 归一化
-   ├─ 可疑 → AI 文本/视觉模型（OpenAI 兼容）
-   ├─ 删消息、禁言、封禁、记录 strikes
-   ├─ 删除日志、账号池、白名单、反馈样本
-   └─ /ban /unban /whitelist /restore /stats
-          │
-          ▼
-   SQLite (WAL)  ← 共享命名卷 adguard_data
-          ▲
-webui 容器 (FastAPI + Jinja2 + Chart.js 静态文件)
-   └─ 登录 → 概览 / 工单 / 日志 / 规则 / AI 路由 / 群组与授权 / 审计
+   │  long polling                     浏览器 / HTTPS 反代
+   ▼                                         │
+adguard 容器（同一进程，python -m app.service）
+   ├─ python-telegram-bot：预过滤 / AI 审核 / 删消息 / 处罚 / 管理命令
+   ├─ FastAPI + Jinja2 + Chart.js：登录 / 概览 / 日志 / 设置 / 工单 / 审计
+   └─ 共用 app/repository.py → SQLite (WAL)，命名卷 adguard_data
 ```
 
-- `app/bot.py`：Telegram 事件处理与命令；`app/prefilter.py`、`app/normalize.py`：本地判定；`app/ai.py`：模型调用、JSON 解析与缓存；`app/repository.py`：SQLite 访问；`app/admin_actions.py`：恢复/解封的 Telegram 与 DB 联动；`app/webui.py`：Web 应用；`app/tickets.py`、`app/ticket_alerts.py`：工单与告警；`app/crypto.py`：AI 供应商密钥加密。
+- `app/service.py`：启动 Bot 和 WebUI；`app/runtime.py`：管理共进程启动、就绪与有序退出；`app/bot.py`：Telegram 事件处理与命令；`app/prefilter.py`、`app/normalize.py`：本地判定；`app/ai.py`：模型调用、JSON 解析与缓存；`app/repository.py`：单实例 SQLite 访问；`app/admin_actions.py`：恢复/解封的 Telegram 与 DB 联动；`app/webui.py`：Web 应用；`app/tickets.py`、`app/ticket_alerts.py`：工单与告警；`app/crypto.py`：AI 供应商密钥加密。
 - 文本模型默认 `AI_BASE_URL=https://api.deepseek.com`、`AI_MODEL=deepseek-chat`，改这两个即可换任意 OpenAI 兼容服务。
 - **bot 使用 long polling，不需要公网 webhook。** WebUI 默认只监听宿主机 `127.0.0.1:${WEBUI_BIND_PORT:-8080}`，通过 Nginx 暴露 HTTPS。
 
@@ -116,12 +108,13 @@ openssl rand -hex 32     # 生成 WEBUI_SECRET_KEY
 ```bash
 docker compose up -d --build
 docker compose ps
-docker compose logs -f bot       # Ctrl-C 退出日志查看，不会停止容器
+docker compose logs -f adguard   # Ctrl-C 退出日志查看，不会停止容器
+docker compose ps                # 一个 adguard 服务
 curl -fsS http://127.0.0.1:8080/health
 ```
 
-- `bot` 与 `webui` 使用同一镜像、同一个命名卷 `adguard_data`；SQLite 开启 WAL，适合低并发管理读取。
-- WebUI 健康检查：`GET /health` 返回 `{"status": "ok", "service": "adguard-webui"}`（不要求登录，不暴露敏感信息）。
+- Compose 仅定义一个 `adguard` 服务：同一个镜像和进程运行 Telegram 轮询与 FastAPI，共用命名卷 `adguard_data` 的文件路径；SQLite 开启 WAL。覆盖已有的双容器部署时，新服务仍挂载同一个 `telegram-adguard_adguard_data` 命名卷，请不要执行 `down -v` 或删除旧卷。
+- WebUI 健康检查：Bot 启动成功且 WebUI 可访问后，`GET /health` 返回 `{"status": "ok", "service": "adguard"}`；仍在启动时返回 `503`。Bot 启动失败或任一服务退出时，进程退出，由 Compose 重启（不要求登录，不暴露敏感信息）。
 - 仅需重新构建：`docker compose up -d --build`；更新代码后同样执行。
 - 停止：`docker compose down`（保留数据卷）。**`docker compose down -v` 会删除数据卷和全部数据，慎用。**
 
@@ -210,7 +203,7 @@ server {
 1. DNS A/AAAA 记录指向 VPS；`docker-compose.yml` 默认只发布 `127.0.0.1:8080`，公网只能经反代进入。
 2. 申请证书（二选一）：`certbot certonly --standalone -d adguard.example.com`（先停 80 占用）或使用 `certbot --nginx`；把示例里的域名与证书路径改对。
 3. 复制示例到 `/etc/nginx/sites-available/adguard` 并链接到 `sites-enabled`，`nginx -t && systemctl reload nginx`。
-4. `.env` 设置 `WEBUI_COOKIE_SECURE=true`，然后 `docker compose up -d` 重建 webui（环境变量变更需重建容器）。
+4. `.env` 设置 `WEBUI_COOKIE_SECURE=true`，然后 `docker compose up -d` 重建 adguard（环境变量变更需重建容器）。
 5. 防火墙只开放 22/80/443，**不要**把 8080 暴露到公网。
 
 WebUI 自身有登录鉴权、CSRF 校验、安全响应头，以及进程内登录限速：同一 IP + 用户名 5 分钟内最多失败 8 次，超限返回 429，重启后计数清空。面向公网仍建议在 Nginx 加 `limit_req` / fail2ban，或限制来源 IP。
@@ -223,11 +216,11 @@ WebUI 自身有登录鉴权、CSRF 校验、安全响应头，以及进程内登
 - **在线备份**（推荐，用 SQLite backup API 保证 WAL 一致性）：
 
 ```bash
-docker compose exec -T webui python -c "import sqlite3; s=sqlite3.connect('/app/data/adguard.db'); d=sqlite3.connect('/app/data/adguard-backup.db'); s.backup(d); d.close(); s.close()"
-docker compose cp webui:/app/data/adguard-backup.db ./adguard-backup-$(date +%F).db
+docker compose exec -T adguard python -c "import sqlite3; s=sqlite3.connect('/app/data/adguard.db'); d=sqlite3.connect('/app/data/adguard-backup.db'); s.backup(d); d.close(); s.close()"
+docker compose cp adguard:/app/data/adguard-backup.db ./adguard-backup-$(date +%F).db
 ```
 
-- 恢复：`docker compose down` 后把备份文件放回数据卷并命名 `adguard.db`（或临时起容器 `docker compose cp ./backup.db webui:/app/data/adguard.db`），再 `docker compose up -d`。
+- 恢复：`docker compose down` 后把备份文件放回数据卷并命名 `adguard.db`（或临时起容器 `docker compose cp ./backup.db adguard:/app/data/adguard.db`），再 `docker compose up -d`。
 - 清理过期数据由 bot 后台任务完成（账号池、白名单、AI 缓存）；`/stats` 与 WebUI 只读取现有数据。
 - **重置**：`docker compose down -v` 会删除日志、池、白名单与设置，请先备份。
 
@@ -256,10 +249,10 @@ python -m venv .venv
 .venv/Scripts/python -m unittest discover -s tests -v
 ```
 
-- 40 个 unittest 全部通过：预过滤/归一化、模型 JSON 解析与缓存（MockTransport）、strikes/账号池/白名单/清理/恢复/日志排序、误杀恢复动作（含并发恢复只重发一次）、WebUI 登录/CSRF/页面筛选/恢复/解封/加白/设置、频道身份 sender_chat 送审、真实 bot 跳过、编辑不重复计数、并发编辑只处罚一次、时区日界、消息认领与过期。
+- 47 个 unittest 全部通过：预过滤/归一化、模型 JSON 解析与缓存（MockTransport）、strikes/账号池/白名单/清理/恢复/日志排序、误杀恢复动作（含并发恢复只重发一次）、WebUI 登录/CSRF/页面筛选/恢复/解封/加白/设置、频道身份 sender_chat 送审、真实 bot 跳过、编辑不重复计数、并发编辑只处罚一次、时区日界、消息认领与过期，以及单进程启动、健康状态、失败传播和有序退出。
 - 新增测试覆盖群组/用户权限隔离、工单 AI 初筛不越权与仅切换开关、告警一次性与群开关、加密密钥存储、继承设置不覆盖、正则可选切换与按群/权限校验。
 - `python -m compileall -q app tests` 通过。
-- 本开发环境**没有 Docker**，因此 `docker compose up` 与镜像构建尚未在本地执行；首次在 VPS 上运行请留意 `docker compose logs -f bot` 与 `webui` 日志。
+- 本开发环境**没有 Docker**，因此 `docker compose up` 与镜像构建尚未在本地执行；首次在 VPS 上运行请留意 `docker compose logs -f adguard` 日志。
 - **尚未连接真实 Telegram / DeepSeek 做端到端验证。** 建议上线前：
   1. 建测试群 + 测试 bot，给足管理员权限；先设置 `AI_ENABLED=false` 或保持默认并观察 `/stats`。
   2. 用测试账号发送：普通闲聊（不应调用模型）、明显广告（应删）、带链接/谐音/零宽字符的广告、转发/频道马甲消息、新成员入群消息。
@@ -274,7 +267,7 @@ python -m venv .venv
 - 账号池按 user ID 匹配；频道马甲在日志中记录 sender_chat 信息并封禁频道，但池以用户/频道数字 ID 为主。
 - 处置失败（如 bot 缺管理员权限）会记录在日志字段与 WebUI 中，不会自动重试删除；请确保权限充足并查看 `delete_ok` / `punishment_ok` / `error`。
 - 模型判定存在误报漏报；上线初期建议阈值偏保守并结合恢复功能。自动审核不替代人工管理。
-- SQLite WAL 适合单 bot 实例 + 低并发 WebUI。同一消息的并发原始/编辑更新由进程内 SQLite 认领表去重（600 秒 TTL），但**不要**为 bot 启动多个副本（Telegram polling 会重复处理更新）。
+- SQLite WAL 适合这组同进程 Bot 与 WebUI + 低并发访问。同一消息的并发原始/编辑更新由进程内 SQLite 认领表去重（600 秒 TTL），但**不要**启动多个容器副本（Telegram polling 会重复处理更新）。
 - 时间过滤使用 UTC 存储字符串；WebUI 展示按 `TIMEZONE` 转换；日志页的按日期筛选基于 UTC 日期；概览的趋势与分类占比按 `TIMEZONE` 的本地日界计算。
 - WebUI 使用管理员密码或 Telegram 一次性登录码（不是独立用户密码体系）；委托管理员按群组权限隔离，不能完整替代组织级 SSO。管理员密码无找回；登录限速是单进程内存级（重启清空），公网部署请叠加反代限速、fail2ban 或来源 IP 白名单。
 - 日志日期筛选按 UTC 日期；工单 AI 初筛是辅助信息，管理员应确认证据，系统不会因工单 AI 分数自动解封/加白或改变优先级。
@@ -288,6 +281,8 @@ telegram-adguard/
 ├─ app/
 │  ├─ __init__.py
 │  ├─ bot.py               # Telegram handlers、管理命令、后台清理
+│  ├─ service.py           # Bot 与 WebUI 的单一启动入口
+│  ├─ runtime.py           # 共进程生命周期与退出
 │  ├─ prefilter.py         # 本地风险打分
 │  ├─ normalize.py         # 全角/零宽/同形字/谐音归一化
 │  ├─ ai.py                # OpenAI 兼容文本/视觉调用、解析、缓存
@@ -308,6 +303,7 @@ telegram-adguard/
 ├─ tests/test_core.py
 ├─ tests/test_webui.py
 ├─ tests/test_tickets.py
+├─ tests/test_runtime.py
 ├─ Dockerfile
 ├─ docker-compose.yml
 ├─ requirements.txt

@@ -250,6 +250,8 @@ class WebUITest(unittest.TestCase):
         self.assertEqual(anonymous.status_code, 303)
         self.assertTrue(anonymous.headers["location"].startswith("/login"))
 
+        # When a bot token is configured, /health reports the bot lifecycle.
+        self.app.state.service_status.ready = True
         health = self.client.get("/health")
         self.assertEqual(health.status_code, 200)
         self.assertEqual(health.json()["status"], "ok")
