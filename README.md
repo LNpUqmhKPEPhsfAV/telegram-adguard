@@ -106,14 +106,14 @@ openssl rand -hex 32     # 生成 WEBUI_SECRET_KEY
 ### 3. 启动
 
 ```bash
-docker compose up -d --build
+docker compose up -d --build --remove-orphans
 docker compose ps
 docker compose logs -f adguard   # Ctrl-C 退出日志查看，不会停止容器
 docker compose ps                # 一个 adguard 服务
 curl -fsS http://127.0.0.1:8080/health
 ```
 
-- Compose 仅定义一个 `adguard` 服务：同一个镜像和进程运行 Telegram 轮询与 FastAPI，共用命名卷 `adguard_data` 的文件路径；SQLite 开启 WAL。覆盖已有的双容器部署时，新服务仍挂载同一个 `telegram-adguard_adguard_data` 命名卷，请不要执行 `down -v` 或删除旧卷。
+- Compose 仅定义一个 `adguard` 服务：同一个镜像和进程运行 Telegram 轮询与 FastAPI，共用命名卷 `adguard_data` 的文件路径；SQLite 开启 WAL。从旧双容器版升级请用上面的 `--remove-orphans`：它会清理旧的 `bot`、`webui` 容器并释放 8080 端口，但不会删除同一个 `telegram-adguard_adguard_data` 卷。**不要加 `-v`**；也可先 `docker compose down`（不带 `-v`）再重新启动，会有短暂停机。
 - WebUI 健康检查：Bot 启动成功且 WebUI 可访问后，`GET /health` 返回 `{"status": "ok", "service": "adguard"}`；仍在启动时返回 `503`。Bot 启动失败或任一服务退出时，进程退出，由 Compose 重启（不要求登录，不暴露敏感信息）。
 - 仅需重新构建：`docker compose up -d --build`；更新代码后同样执行。
 - 停止：`docker compose down`（保留数据卷）。**`docker compose down -v` 会删除数据卷和全部数据，慎用。**
