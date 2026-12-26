@@ -14,7 +14,7 @@ import httpx
 
 from .config import EnvConfig
 from .crypto import decrypt_secret
-from .repository import Database
+from .storage import Database
 from .utils import utcnow
 
 logger = logging.getLogger(__name__)

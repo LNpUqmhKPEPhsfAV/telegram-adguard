@@ -7,7 +7,7 @@ from typing import Any
 
 from telegram.error import TelegramError
 
-from .repository import Database
+from .storage import Database
 from .tickets import ticket_quality_text
 from .utils import to_iso, utcnow
 

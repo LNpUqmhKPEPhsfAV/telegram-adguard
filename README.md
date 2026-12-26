@@ -42,7 +42,11 @@ adguard 容器（同一进程，python -m app.service）
    └─ 共用 app/repository.py → SQLite (WAL)，命名卷 adguard_data
 ```
 
-- `app/service.py`：启动 Bot 和 WebUI；`app/runtime.py`：管理共进程启动、就绪与有序退出；`app/bot.py`：Telegram 事件处理与命令；`app/prefilter.py`、`app/normalize.py`：本地判定；`app/ai.py`：模型调用、JSON 解析与缓存；`app/repository.py`：单实例 SQLite 访问；`app/admin_actions.py`：恢复/解封的 Telegram 与 DB 联动；`app/webui.py`：Web 应用；`app/tickets.py`、`app/ticket_alerts.py`：工单与告警；`app/crypto.py`：AI 供应商密钥加密。
+- `app/service.py`：启动 Bot 和 WebUI；`app/runtime.py`：管理共进程启动、就绪与有序退出。
+- `app/bot.py`：装配 Telegram 事件处理；`app/bot_moderation.py`：消息审核、图片与入群简介检查；`app/bot_runtime.py`：运行时类型与共享辅助；`app/bot_admin.py`：管理命令与设置面板；`app/bot_tickets.py`：工单命令。
+- `app/prefilter.py`、`app/normalize.py`：本地判定与归一化；`app/ai.py`：模型调用、JSON 解析与缓存；`app/admin_actions.py`：恢复/解封的 Telegram 与 DB 联动。
+- `app/repository.py`：稳定的 `Database` 仓储门面，实现按领域拆分到 `app/storage/`；`app/webui.py`：FastAPI 应用装配、会话、CSRF 与模板辅助；`app/web_routes/`：按领域注册的 Web 路由；`app/web_support.py`：Web 共享常量与分页/格式化辅助。
+- `app/tickets.py`、`app/ticket_alerts.py`：工单与告警；`app/crypto.py`：AI 供应商密钥加密。
 - 文本模型默认 `AI_BASE_URL=https://api.deepseek.com`、`AI_MODEL=deepseek-chat`，改这两个即可换任意 OpenAI 兼容服务。
 - **bot 使用 long polling，不需要公网 webhook。** WebUI 默认只监听宿主机 `127.0.0.1:${WEBUI_BIND_PORT:-8080}`，通过 Nginx 暴露 HTTPS。
 
@@ -252,7 +256,7 @@ python -m venv .venv
 .venv/Scripts/python -m unittest discover -s tests -v
 ```
 
-- 47 个 unittest 全部通过：预过滤/归一化、模型 JSON 解析与缓存（MockTransport）、strikes/账号池/白名单/清理/恢复/日志排序、误杀恢复动作（含并发恢复只重发一次）、WebUI 登录/CSRF/页面筛选/恢复/解封/加白/设置、频道身份 sender_chat 送审、真实 bot 跳过、编辑不重复计数、并发编辑只处罚一次、时区日界、消息认领与过期，以及单进程启动、健康状态、失败传播和有序退出。
+- 58 个 unittest 全部通过：预过滤/归一化、模型 JSON 解析与缓存（MockTransport）、strikes/账号池/白名单/清理/恢复/日志排序、误杀恢复动作（含并发恢复只重发一次）、WebUI 登录/CSRF/页面筛选/恢复/解封/加白/设置、频道身份 sender_chat 送审、真实 bot 跳过、编辑不重复计数、并发编辑只处罚一次、时区日界、消息认领与过期，以及单进程启动、健康状态、失败传播和有序退出。
 - 新增测试覆盖群组/用户权限隔离、工单 AI 初筛不越权与仅切换开关、告警一次性与群开关、加密密钥存储、继承设置不覆盖、正则可选切换与按群/权限校验。
 - `python -m compileall -q app tests` 通过。
 - 本开发环境**没有 Docker**，因此 `docker compose up` 与镜像构建尚未在本地执行；首次在 VPS 上运行请留意 `docker compose logs -f adguard` 日志。
@@ -283,13 +287,18 @@ python -m venv .venv
 telegram-adguard/
 ├─ app/
 │  ├─ __init__.py
-│  ├─ bot.py               # Telegram handlers、管理命令、后台清理
+│  ├─ bot.py               # Telegram handler 装配与生命周期钩子
+│  ├─ bot_moderation.py    # 消息审核、图片与入群简介检查
+│  ├─ bot_runtime.py       # 运行时类型与共享辅助
+│  ├─ bot_admin.py         # 管理命令、群设置与权限命令
+│  ├─ bot_tickets.py       # 工单命令
 │  ├─ service.py           # Bot 与 WebUI 的单一启动入口
 │  ├─ runtime.py           # 共进程生命周期与退出
 │  ├─ prefilter.py         # 本地风险打分
 │  ├─ normalize.py         # 全角/零宽/同形字/谐音归一化
 │  ├─ ai.py                # OpenAI 兼容文本/视觉调用、解析、缓存
-│  ├─ repository.py        # SQLite 数据访问
+│  ├─ repository.py        # SQLite 仓储门面（Database）
+│  ├─ storage/             # 按领域拆分的 SQLite 实现
 │  ├─ admin_actions.py     # 误杀恢复、解封/加白的联动操作
 │  ├─ config.py            # 环境变量与校验
 │  ├─ settings_schema.py   # WebUI 设置项定义
@@ -297,16 +306,15 @@ telegram-adguard/
 │  ├─ ticket_alerts.py     # 通知管理员
 │  ├─ crypto.py            # AI 密钥加密
 │  ├─ telegram_api.py      # 直接 Bot API 调用（重发消息、解除处罚）
-│  ├─ webui.py             # FastAPI 应用与路由
+│  ├─ webui.py             # FastAPI 应用装配、会话/CSRF/模板辅助
+│  ├─ web_routes/          # 按领域拆分的 FastAPI 路由
+│  ├─ web_support.py       # Web 常量与分页/格式化辅助
 │  ├─ schema.sql           # 数据库结构
 │  ├─ templates/           # Jinja2 页面
 │  └─ static/              # CSS / JS / 本地 Chart.js
 ├─ deploy/nginx-adguard.conf.example
 ├─ deploy/Caddyfile.example
-├─ tests/test_core.py
-├─ tests/test_webui.py
-├─ tests/test_tickets.py
-├─ tests/test_runtime.py
+├─ tests/                  # 单元/集成测试（核心、WebUI、工单、运行时、连接）
 ├─ Dockerfile
 ├─ docker-compose.yml
 ├─ requirements.txt

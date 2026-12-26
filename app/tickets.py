@@ -5,7 +5,7 @@ import logging
 from typing import Any
 
 from .ai import AIError, AIJudge, TicketQuality
-from .repository import Database
+from .storage import Database
 
 logger = logging.getLogger(__name__)
 

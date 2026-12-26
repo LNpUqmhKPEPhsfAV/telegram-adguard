@@ -6,7 +6,7 @@ from typing import Any
 
 from .config import EnvConfig, is_placeholder_secret
 from .crypto import decrypt_secret
-from .repository import Database
+from .storage import Database
 
 logger = logging.getLogger(__name__)
 

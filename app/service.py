@@ -5,7 +5,7 @@ import logging
 from .ai import AIJudge
 from .bot import Runtime, build_application
 from .config import EnvConfig
-from .repository import Database
+from .storage import Database
 from .runtime import run_managed_services
 from .utils import load_tz
 

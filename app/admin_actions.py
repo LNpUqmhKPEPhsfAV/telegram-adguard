@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .config import EnvConfig
-from .repository import Database
+from .storage import Database
 from .telegram_api import TelegramAPI, TelegramAPIError
 from .utils import day_key, load_tz, utcnow
 

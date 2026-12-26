@@ -6,7 +6,7 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from fastapi.testclient import TestClient
 
@@ -162,6 +162,21 @@ class TicketWorkflowTests(unittest.TestCase):
                     "body": "关闭自动初筛的正文", "category": "other"}, follow_redirects=False)
                 self.assertEqual(response.status_code, 303, response.text)
                 mock_assess.assert_not_awaited()
+
+    def test_web_ticket_ai_auto_review_uses_patchable_assessor(self) -> None:
+        self.repo.update_settings({"ticket_auto_ai_review": True}, "test")
+        app = create_app(self.env)
+        with TestClient(app, base_url="http://testserver") as client:
+            token = CSRF_RE.search(client.get("/login").text).group(1)
+            client.post("/login", data={"csrf_token": token, "username": "admin",
+                        "password": "correct horse battery staple", "next": "/tickets"})
+            token = CSRF_RE.search(client.get("/tickets").text).group(1)
+            with patch("app.webui.assess_ticket_with_ai", new_callable=AsyncMock,
+                       return_value="genuine") as mock_assess:
+                response = client.post("/tickets", data={"csrf_token": token, "subject": "测试",
+                    "body": "开启自动初筛的正文", "category": "other"}, follow_redirects=False)
+                self.assertEqual(response.status_code, 303, response.text)
+                mock_assess.assert_awaited_once()
 
     def test_group_settings_do_not_flatten_unchecked_inherited_switches(self) -> None:
         app = create_app(self.env)
