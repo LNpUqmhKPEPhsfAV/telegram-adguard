@@ -17,7 +17,7 @@ from ..web_support import (
     _safe_next,
 )
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("app.webui")
 
 
 def register_members_routes(app, deps):

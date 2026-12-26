@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hmac
-import logging
 import secrets
 from pathlib import Path
 from types import SimpleNamespace
@@ -48,8 +47,6 @@ from .web_routes.members import register_members_routes
 from .web_routes.rules import register_rules_routes
 from .web_routes.settings import register_settings_routes
 from .web_routes.tickets import register_tickets_routes
-
-logger = logging.getLogger(__name__)
 
 
 def create_app(env: EnvConfig | None = None, *, repo: Database | None = None) -> FastAPI:

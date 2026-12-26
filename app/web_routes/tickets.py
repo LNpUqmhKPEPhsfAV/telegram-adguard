@@ -17,7 +17,7 @@ from ..web_support import (
     _page_url,
 )
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("app.webui")
 
 
 def register_tickets_routes(app, deps):

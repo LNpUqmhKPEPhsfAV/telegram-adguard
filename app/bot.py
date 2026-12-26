@@ -62,9 +62,12 @@ from .utils import day_key, load_tz, parse_ts, to_iso, truncate, utcnow
 logger = logging.getLogger(__name__)
 
 from .bot_runtime import (
+    ADMIN_CACHE_TTL,
+    ALLOWED_GROUP_TYPES,
     Actor,
     Runtime,
     Target,
+    _PUNISHMENT_ALERT_LABELS,
     _actor_from_message,
     _actor_label,
     _admin_status,
@@ -80,9 +83,12 @@ from .bot_runtime import (
     _runtime,
     _safe_reply,
     _safe_reply_markup,
+    _send_admin_alert,
     _vision_available,
 )
 from .bot_admin import (
+    IMAGE_MODE_LABELS,
+    PANEL_TOGGLES,
     _command_tail,
     _extract_days,
     _panel_keyboard,
@@ -105,11 +111,22 @@ from .bot_admin import (
     cmd_whitelist,
     on_settings_callback,
 )
-from .bot_tickets import cmd_reply, cmd_ticket, cmd_tickets
+from .bot_tickets import (
+    _can_staff_ticket,
+    _ticket_detail_text,
+    _ticket_quality_text,
+    cmd_reply,
+    cmd_ticket,
+    cmd_tickets,
+)
 from .bot_moderation import (
+    FORWARD_SOURCES,
+    MODEL_SOURCES,
+    _execute_actions,
     _handle_detection,
     _handle_join_profile_detection,
     _handle_pool_hit,
+    _judge_photo,
     on_chat_member,
     on_join_request,
     on_message,

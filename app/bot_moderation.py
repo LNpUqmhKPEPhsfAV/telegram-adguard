@@ -1,65 +1,19 @@
 from __future__ import annotations
 
-import asyncio
 import logging
-import re
-import time
-from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any
-from zoneinfo import ZoneInfo
 
-from telegram import (
-    Bot,
-    BotCommand,
-    Chat,
-    ChatPermissions,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    Message,
-    Update,
-    User,
-)
+from telegram import Chat, Message, Update, User
 from telegram.error import TelegramError
-from telegram.request import HTTPXRequest
-from telegram.ext import (
-    Application,
-    ApplicationBuilder,
-    CallbackQueryHandler,
-    ChatJoinRequestHandler,
-    ChatMemberHandler,
-    CommandHandler,
-    ContextTypes,
-    MessageHandler,
-    filters,
-)
+from telegram.ext import ContextTypes
 
-from .admin_actions import AdminActionError, release_account, restore_log_entry
-from .ai import (
-    AIError,
-    AIJudge,
-    AIResult,
-    CATEGORY_LABELS,
-    JudgeOutcome,
-    TICKET_QUALITY_LABELS,
-)
-from .config import EnvConfig
+from .ai import AIError, JudgeOutcome
 from .normalize import normalize_text
 from .prefilter import PrefilterResult, evaluate_prefilter
-from .storage import Database
-from .ticket_alerts import alert_ticket
-from .tickets import (
-    DELEGATE_PERMISSIONS,
-    PERMISSION_LABELS,
-    TICKET_CATEGORY_LABELS,
-    TICKET_PRIORITY_LABELS,
-    TICKET_STATUS_LABELS,
-    assess_ticket_with_ai,
-    parse_permissions,
-)
-from .utils import day_key, load_tz, parse_ts, to_iso, truncate, utcnow
+from .utils import day_key, to_iso, truncate, utcnow
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("app.bot")
 
 FORWARD_SOURCES = {"channel", "forward"}
 MODEL_SOURCES = {"text", "image", "text+image", "profile_bio", "profile_avatar"}
@@ -79,7 +33,6 @@ from .bot_runtime import (
     _is_new_member,
     _muted_permissions,
     _runtime,
-    _safe_reply,
     _vision_available,
 )
 

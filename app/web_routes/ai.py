@@ -7,7 +7,7 @@ from ..crypto import encrypt_secret
 from fastapi import HTTPException, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("app.webui")
 
 
 def register_ai_routes(app, deps):
