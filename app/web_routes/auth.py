@@ -15,6 +15,40 @@ from ..web_support import (
 )
 
 
+_MAX_FAILURE_KEYS = 2000
+
+
+def _client_ip(request: Request) -> str:
+    host = request.client.host if request.client else "unknown"
+    if host in {"127.0.0.1", "::1"}:
+        real_ip = request.headers.get("x-real-ip", "").strip()
+        if real_ip:
+            return real_ip[:64]
+    return host
+
+
+def _is_rate_limited(login_failures: dict[str, list[float]], key: str, now_mono: float) -> bool:
+    attempts = [stamp for stamp in login_failures.get(key, []) if now_mono - stamp < LOGIN_WINDOW_SECONDS]
+    if attempts:
+        login_failures[key] = attempts
+    else:
+        login_failures.pop(key, None)
+    return len(attempts) >= LOGIN_MAX_FAILURES
+
+
+def _record_failure(login_failures: dict[str, list[float]], key: str, now_mono: float) -> None:
+    if key not in login_failures and len(login_failures) >= _MAX_FAILURE_KEYS:
+        expired = [
+            k for k, stamps in login_failures.items()
+            if not any(now_mono - s < LOGIN_WINDOW_SECONDS for s in stamps)
+        ]
+        for k in expired:
+            login_failures.pop(k, None)
+        while len(login_failures) >= _MAX_FAILURE_KEYS:
+            login_failures.pop(next(iter(login_failures)))
+    login_failures.setdefault(key, []).append(now_mono)
+
+
 def register_auth_routes(app, deps):
     env = deps.env
     flash = deps.flash
@@ -47,15 +81,10 @@ def register_auth_routes(app, deps):
         username = str(form.get("username") or "").strip()[:128]
         password = str(form.get("password") or "")
         next_url = _safe_next(form.get("next"), "/")
-        ip = request.client.host if request.client else "unknown"
+        ip = _client_ip(request)
         key = f"{ip}|{username.casefold()}"
         now_mono = time.monotonic()
-        attempts = [stamp for stamp in login_failures.get(key, []) if now_mono - stamp < LOGIN_WINDOW_SECONDS]
-        if attempts:
-            login_failures[key] = attempts
-        else:
-            login_failures.pop(key, None)
-        if len(attempts) >= LOGIN_MAX_FAILURES:
+        if _is_rate_limited(login_failures, key, now_mono):
             return render(
                 request,
                 "login.html",
@@ -73,7 +102,7 @@ def register_auth_routes(app, deps):
             password.encode("utf-8"), env.webui_password.encode("utf-8")
         )
         if not (user_ok and pass_ok):
-            login_failures.setdefault(key, []).append(now_mono)
+            _record_failure(login_failures, key, now_mono)
             return render(
                 request,
                 "login.html",
@@ -100,8 +129,23 @@ def register_auth_routes(app, deps):
         verify_csrf(request, form.get("csrf_token"))
         code = str(form.get("code") or "").strip()
         next_url = _safe_next(form.get("next"), "/tickets")
+        ip = _client_ip(request)
+        code_key = f"code|{ip}"
+        now_mono = time.monotonic()
+        if _is_rate_limited(login_failures, code_key, now_mono):
+            return render(
+                request,
+                "login.html",
+                status_code=429,
+                csrf_token=get_csrf(request),
+                next_url=next_url,
+                error="登录码尝试过于频繁，请 5 分钟后再试。",
+                username_value="",
+                flash=None,
+            )
         record = repo.consume_login_code(code)
         if record is None:
+            _record_failure(login_failures, code_key, now_mono)
             return render(
                 request,
                 "login.html",
@@ -112,6 +156,7 @@ def register_auth_routes(app, deps):
                 username_value="",
                 flash=None,
             )
+        login_failures.pop(code_key, None)
         user_id = int(record["user_id"])
         grants = repo.get_delegated_admin_for_user(user_id)
         if env.is_super_admin(user_id):

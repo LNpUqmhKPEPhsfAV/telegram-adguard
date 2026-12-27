@@ -41,8 +41,8 @@ class DatabaseCore:
             Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.path, timeout=30)
+    def _connect(self, *, isolation_level: str | None = "") -> sqlite3.Connection:
+        conn = sqlite3.connect(self.path, timeout=30, isolation_level=isolation_level)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=30000")
         conn.execute("PRAGMA foreign_keys=ON")
@@ -50,12 +50,15 @@ class DatabaseCore:
 
     @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
-        conn = self._connect()
+        conn = self._connect(isolation_level=None)
         try:
+            conn.execute("BEGIN IMMEDIATE")
             yield conn
-            conn.commit()
+            if conn.in_transaction:
+                conn.execute("COMMIT")
         except Exception:
-            conn.rollback()
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
             raise
         finally:
             conn.close()
@@ -70,9 +73,13 @@ class DatabaseCore:
 
     def _initialize(self) -> None:
         schema = (Path(__file__).resolve().parents[1] / "schema.sql").read_text(encoding="utf-8")
+        init_conn = self._connect(isolation_level=None)
+        try:
+            init_conn.execute("PRAGMA journal_mode=WAL")
+            init_conn.executescript(schema)
+        finally:
+            init_conn.close()
         with self._transaction() as conn:
-            conn.execute("PRAGMA journal_mode=WAL")
-            conn.executescript(schema)
             metric_columns = {row["name"] for row in conn.execute("PRAGMA table_info(metrics_daily)")}
             if "alerts_sent" not in metric_columns:
                 # Existing volumes predate the alert counter; keep their metrics.

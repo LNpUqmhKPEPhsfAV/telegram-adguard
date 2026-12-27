@@ -507,6 +507,38 @@ class WebUITest(unittest.TestCase):
         self.assertEqual(self.repo.get_settings()["mute_after_strikes"], current["mute_after_strikes"])
         self.assertEqual(self.repo.get_settings()["ban_after_strikes"], current["ban_after_strikes"])
 
+    def test_login_code_rate_limit_and_proxy_real_ip(self) -> None:
+        fresh_client = TestClient(self.app, client=("127.0.0.1", 50000))
+        login_page = fresh_client.get("/login")
+        csrf = re.search(r'name="csrf_token"\s+value="([^"]+)"', login_page.text).group(1)
+
+        # Repeated invalid login codes from the same client IP trigger 429.
+        for _ in range(8):
+            resp = fresh_client.post(
+                "/login/code",
+                data={"csrf_token": csrf, "code": "BADCODE1"},
+                headers={"X-Real-IP": "198.51.100.10"},
+                follow_redirects=False,
+            )
+            self.assertEqual(resp.status_code, 401)
+        blocked = fresh_client.post(
+            "/login/code",
+            data={"csrf_token": csrf, "code": "BADCODE1"},
+            headers={"X-Real-IP": "198.51.100.10"},
+            follow_redirects=False,
+        )
+        self.assertEqual(blocked.status_code, 429)
+
+        # A different X-Real-IP behind loopback proxy is not blocked.
+        code = self.repo.create_login_code(user_id=1001, username="boss", display_name="Boss")
+        ok = fresh_client.post(
+            "/login/code",
+            data={"csrf_token": csrf, "code": code},
+            headers={"X-Real-IP": "198.51.100.11"},
+            follow_redirects=False,
+        )
+        self.assertEqual(ok.status_code, 303)
+
 
 if __name__ == "__main__":
     unittest.main()

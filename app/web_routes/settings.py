@@ -190,6 +190,7 @@ def register_settings_routes(app, deps):
         repo.update_service_config(actor_name(request), **updates)
         new_env = load_effective_env(base_env, repo)
         app.state.env = new_env
+        deps.env = new_env
         runtime = getattr(app.state, "runtime", None)
         if runtime is not None:
             runtime.env = new_env

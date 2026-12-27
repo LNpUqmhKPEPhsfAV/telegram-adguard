@@ -711,6 +711,35 @@ class BotHandlerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([g["chat_id"] for g in groups], [-100501])
         self.assertEqual(groups[0]["title"], "申请入群测试群")
 
+    async def test_hidden_text_link_entity_is_inspected(self) -> None:
+        ai = StaticAI(AIResult(True, 0.92, "隐藏外链广告", "promo"))
+        runtime = self._runtime(ai)
+        old_joined = utcnow() - timedelta(days=30)
+        self.repo.record_member_join(
+            chat_id=self.chat.id, chat_title=self.chat.title, chat_username=self.chat.username,
+            user_id=504, username="veteran", display_name="老成员", joined_at=old_joined,
+        )
+        for _ in range(10):
+            self.repo.register_message(
+                chat_id=self.chat.id, chat_title=self.chat.title, chat_username=self.chat.username,
+                user_id=504, username="veteran", display_name="老成员", now=utcnow(),
+            )
+        message = make_message(
+            chat_id=self.chat.id,
+            sender_chat=None,
+            from_user=SimpleNamespace(id=504, is_bot=False, username="veteran", full_name="老成员"),
+            message_id=105,
+            text="点我查看详情",
+        )
+        message.entities = [SimpleNamespace(type="text_link", url="https://scam.example.com/ad")]
+        await on_message(self._update(message), self._context(runtime))
+        self.assertEqual(len(ai.calls), 1)
+        self.assertIn("https://scam.example.com/ad", ai.calls[0][0])
+        self.assertEqual(self.bot.deleted, [{"chat_id": -100500, "message_id": 105}])
+        logs = self.repo.list_logs(chat_id=self.chat.id)
+        self.assertEqual(logs["total"], 1)
+        self.assertEqual(logs["items"][0]["original_text"], "点我查看详情")
+
 
 if __name__ == "__main__":
     unittest.main()

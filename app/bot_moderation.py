@@ -300,6 +300,21 @@ async def _handle_detection(
     )
 
 
+def _extract_check_text(message: Message) -> tuple[str, str]:
+    """Return (original_text, text_with_hidden_links) for prefilter and AI inspection."""
+    base = message.text or message.caption or ""
+    hidden_urls: list[str] = []
+    for entity in (*(getattr(message, "entities", None) or ()), *(getattr(message, "caption_entities", None) or ())):
+        if getattr(entity, "type", None) == "text_link":
+            url = str(getattr(entity, "url", "") or "").strip()
+            if url and url not in base and url not in hidden_urls:
+                hidden_urls.append(url)
+    if not hidden_urls:
+        return base, base
+    combined = (base + "\n" + "\n".join(hidden_urls)).strip()
+    return base, combined
+
+
 async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
     chat = update.effective_chat
@@ -307,9 +322,9 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
     if message.is_automatic_forward:
         return
-    text = message.text or message.caption or ""
+    text, check_text = _extract_check_text(message)
     photo = message.photo[-1] if message.photo else None
-    if not text.strip() and photo is None:
+    if not check_text.strip() and photo is None:
         return
     if message.sender_chat is not None and message.sender_chat.id == chat.id:
         return  # anonymous group admin
@@ -360,7 +375,7 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         strict = _is_new_member(member, settings, now)
         force = source in FORWARD_SOURCES
         prefilter = evaluate_prefilter(
-            text,
+            check_text,
             strict=strict,
             force=force,
             enabled=bool(settings.get("prefilter_enabled", True)),
@@ -420,10 +435,10 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         if (
             chosen is None
             and prefilter.suspicious
-            and text.strip()
+            and check_text.strip()
             and settings.get("ai_enabled", True)
         ):
-            normalized = normalize_text(text)
+            normalized = normalize_text(check_text)
             try:
                 text_outcome = await runtime.ai.judge_text(
                     normalized, strict=strict, feedback=feedback, settings=settings, now=now
