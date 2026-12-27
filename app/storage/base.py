@@ -111,13 +111,19 @@ def _id_filter(column: str, ids: list[int] | set[int] | tuple[int, ...]) -> tupl
     return f"{column} IN ({', '.join('?' for _ in values)})", values
 
 
-def _paged(items: list[dict[str, Any]], total: int, page: int, page_size: int) -> dict[str, Any]:
+def _normalize_page(page: int, total: int, page_size: int) -> int:
+    """Clamp a requested page to the range that actually contains rows."""
     page = max(page, 1)
+    pages = max(1, (total + page_size - 1) // page_size)
+    return min(page, pages)
+
+
+def _paged(items: list[dict[str, Any]], total: int, page: int, page_size: int) -> dict[str, Any]:
     pages = max(1, (total + page_size - 1) // page_size)
     return {
         "items": items,
         "total": total,
-        "page": min(page, pages),
+        "page": _normalize_page(page, total, page_size),
         "pages": pages,
         "page_size": page_size,
     }

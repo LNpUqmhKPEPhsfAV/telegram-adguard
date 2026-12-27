@@ -6,7 +6,7 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from ..utils import to_iso, truncate, utcnow
-from .base import _paged
+from .base import _normalize_page, _paged
 
 
 class PoolMixin:
@@ -246,9 +246,10 @@ class PoolMixin:
         page_size = min(max(page_size, 1), 100)
         with self._reader() as conn:
             total = conn.execute(f"SELECT COUNT(*) FROM account_pool {where}", params).fetchone()[0]
+            page = _normalize_page(page, total, page_size)
             rows = conn.execute(
                 f"SELECT * FROM account_pool {where} ORDER BY strikes DESC, last_seen_at DESC LIMIT ? OFFSET ?",
-                [*params, page_size, (max(page, 1) - 1) * page_size],
+                [*params, page_size, (page - 1) * page_size],
             ).fetchall()
         return _paged([dict(row) for row in rows], total, page, page_size)
 

@@ -5,6 +5,7 @@ import base64
 import hashlib
 import json
 import logging
+import math
 import re
 from dataclasses import dataclass
 from datetime import timedelta
@@ -235,10 +236,10 @@ def _score_value(value: Any) -> float:
         raise AIResponseError("模型返回的 score 无效")
     try:
         score = float(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise AIResponseError("模型返回的 score 不是数字") from exc
-    if score != score:
-        raise AIResponseError("模型返回的 score 是 NaN")
+    if not math.isfinite(score):
+        raise AIResponseError("模型返回的 score 不是有限数字")
     if score > 1:
         score = score / 100.0 if score <= 100 else 1.0
     return max(0.0, min(1.0, score))

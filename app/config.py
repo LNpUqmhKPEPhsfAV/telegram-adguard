@@ -34,7 +34,15 @@ def validate_bot_token(value: str) -> str:
     if is_placeholder_secret(token):
         raise ValueError("BOT_TOKEN 仍是示例占位符，请填写 BotFather 发放的真实 token")
     prefix, separator, secret = token.partition(":")
-    if not separator or not prefix.isdigit() or not secret or any(ch.isspace() for ch in token):
+    if (
+        not separator
+        or not prefix.isascii()
+        or not prefix.isdigit()
+        or not secret
+        or not secret.isascii()
+        or not all(ch.isalnum() or ch in "_-" for ch in secret)
+        or any(ch.isspace() for ch in token)
+    ):
         raise ValueError("BOT_TOKEN 格式不正确（应为 123456789:AA...，来自 @BotFather）")
     return token
 
@@ -135,10 +143,11 @@ class EnvConfig:
 
     @property
     def bot_configured(self) -> bool:
-        return bool(
-            self.bot_token and ":" in self.bot_token
-            and not is_placeholder_secret(self.bot_token)
-        )
+        try:
+            validate_bot_token(self.bot_token)
+        except ValueError:
+            return False
+        return True
 
     @property
     def ai_configured(self) -> bool:
@@ -197,8 +206,7 @@ class EnvConfig:
     def validate_for_bot(self) -> None:
         if not self.bot_token:
             raise ValueError("缺少 BOT_TOKEN")
-        if ":" not in self.bot_token:
-            raise ValueError("BOT_TOKEN 格式不正确")
+        validate_bot_token(self.bot_token)
         if not self.ai_base_url.startswith(("http://", "https://")):
             raise ValueError("AI_BASE_URL 必须以 http:// 或 https:// 开头")
         if not self.ai_model:

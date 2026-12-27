@@ -36,7 +36,13 @@ def local_day_bounds(day: date, tz: ZoneInfo) -> tuple[datetime, datetime]:
 
 def truncate(text: str, limit: int = 120, suffix: str = "…") -> str:
     text = text or ""
-    return text if len(text) <= limit else text[: max(0, limit - len(suffix))] + suffix
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    if len(suffix) >= limit:
+        return suffix[:limit]
+    return text[: limit - len(suffix)] + suffix
 
 
 def parse_bool(value: Any, *, default: bool = False) -> bool:

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from ..utils import to_iso, utcnow
-from .base import _paged
+from .base import _normalize_page, _paged
 
 
 class AuditMixin:
@@ -36,6 +36,7 @@ class AuditMixin:
         page = max(page, 1)
         with self._reader() as conn:
             total = conn.execute(f"SELECT COUNT(*) FROM audit_log{where}", params).fetchone()[0]
+            page = _normalize_page(page, total, page_size)
             rows = conn.execute(
                 f"SELECT * FROM audit_log{where} ORDER BY id DESC LIMIT ? OFFSET ?",
                 [*params, page_size, (page - 1) * page_size],

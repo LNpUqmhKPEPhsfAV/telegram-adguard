@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Any
 
 from ..utils import to_iso, utcnow
-from .base import _id_filter, _paged
+from .base import _id_filter, _normalize_page, _paged
 
 
 class MembersMixin:
@@ -190,8 +190,9 @@ class MembersMixin:
         page_size = min(max(page_size, 1), 100)
         with self._reader() as conn:
             total = conn.execute(f"SELECT COUNT(*) FROM whitelist {where}", params).fetchone()[0]
+            page = _normalize_page(page, total, page_size)
             rows = conn.execute(
                 f"SELECT * FROM whitelist {where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
-                [*params, page_size, (max(page, 1) - 1) * page_size],
+                [*params, page_size, (page - 1) * page_size],
             ).fetchall()
         return _paged([dict(row) for row in rows], total, page, page_size)

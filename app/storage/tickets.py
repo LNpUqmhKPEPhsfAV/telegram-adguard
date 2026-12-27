@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Any
 
 from ..utils import to_iso, utcnow
-from .base import _id_filter, _paged
+from .base import _id_filter, _normalize_page, _paged
 
 
 class TicketMixin:
@@ -91,6 +91,7 @@ class TicketMixin:
         page = max(page, 1)
         with self._reader() as conn:
             total = conn.execute(f"SELECT COUNT(*) FROM tickets {where}", params).fetchone()[0]
+            page = _normalize_page(page, total, page_size)
             rows = conn.execute(
                 f"SELECT * FROM tickets {where} ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
                 [*params, page_size, (page - 1) * page_size],

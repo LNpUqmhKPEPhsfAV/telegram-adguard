@@ -6,7 +6,14 @@ from datetime import date, datetime, timedelta
 from typing import Any
 
 from ..utils import to_iso, truncate, utcnow
-from .base import CLAIM_TTL_SECONDS, LOG_COLUMNS, LOG_UPDATE_COLUMNS, _id_filter, _paged
+from .base import (
+    CLAIM_TTL_SECONDS,
+    LOG_COLUMNS,
+    LOG_UPDATE_COLUMNS,
+    _id_filter,
+    _normalize_page,
+    _paged,
+)
 
 
 class ModerationMixin:
@@ -135,6 +142,7 @@ class ModerationMixin:
             total = conn.execute(
                 f"SELECT COUNT(*) FROM moderation_logs {where}", params
             ).fetchone()[0]
+            page = _normalize_page(page, total, page_size)
             rows = conn.execute(
                 f"SELECT * FROM moderation_logs {where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?",
                 [*params, page_size, (page - 1) * page_size],

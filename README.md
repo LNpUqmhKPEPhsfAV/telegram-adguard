@@ -252,12 +252,13 @@ docker compose cp adguard:/app/data/adguard-backup.db ./adguard-backup-$(date +%
 
 ```bash
 python -m venv .venv
-.venv/Scripts/python -m pip install -r requirements.txt   # Windows；Linux 用 .venv/bin/python
+.venv/Scripts/python -m pip install -r requirements-dev.txt   # Windows；Linux 用 .venv/bin/python
 .venv/Scripts/python -m unittest discover -s tests -v
 ```
 
-- 58 个 unittest 全部通过：预过滤/归一化、模型 JSON 解析与缓存（MockTransport）、strikes/账号池/白名单/清理/恢复/日志排序、误杀恢复动作（含并发恢复只重发一次）、WebUI 登录/CSRF/页面筛选/恢复/解封/加白/设置、频道身份 sender_chat 送审、真实 bot 跳过、编辑不重复计数、并发编辑只处罚一次、时区日界、消息认领与过期，以及单进程启动、健康状态、失败传播和有序退出。
+- 70 项 unittest 全部通过（其中 12 项是 Hypothesis 属性/状态机测试，每项会执行多组生成用例）：预过滤/归一化、模型 JSON 解析与缓存（MockTransport）、strikes/账号池/白名单/清理/恢复/日志排序、误杀恢复动作（含并发恢复只重发一次）、WebUI 登录/CSRF/页面筛选/恢复/解封/加白/设置、频道身份 sender_chat 送审、真实 bot 跳过、编辑不重复计数、并发编辑只处罚一次、时区日界、消息认领与过期，以及单进程启动、健康状态、失败传播和有序退出。
 - 新增测试覆盖群组/用户权限隔离、工单 AI 初筛不越权与仅切换开关、告警一次性与群开关、加密密钥存储、继承设置不覆盖、正则可选切换与按群/权限校验。
+- 新增 `tests/test_properties.py` 用 Hypothesis 验证归一化幂等、预过滤路由不变量、AI 分数边界、截断长度、Bot Token 校验，以及 5 个列表接口的分页归属；有状态测试交替生成多次广告处罚与误杀恢复，检查成员/账号池 strikes 不漂移、不会减成负数、重复恢复不重复回滚。它同时覆盖了本轮修复：分页越界时空页与返回页码不一致、模型分数 `inf`/超大整数导致误判或异常、WebUI/环境对 Bot Token 的判断不一致，以及 `truncate` 在 0/负/短上限时超出长度。
 - `python -m compileall -q app tests` 通过。
 - 本开发环境**没有 Docker**，因此 `docker compose up` 与镜像构建尚未在本地执行；首次在 VPS 上运行请留意 `docker compose logs -f adguard` 日志。
 - **尚未连接真实 Telegram / DeepSeek 做端到端验证。** 建议上线前：
@@ -314,10 +315,11 @@ telegram-adguard/
 │  └─ static/              # CSS / JS / 本地 Chart.js
 ├─ deploy/nginx-adguard.conf.example
 ├─ deploy/Caddyfile.example
-├─ tests/                  # 单元/集成测试（核心、WebUI、工单、运行时、连接）
+├─ tests/                  # 单元/集成测试与 Hypothesis 属性/状态机测试
 ├─ Dockerfile
 ├─ docker-compose.yml
 ├─ requirements.txt
+├─ requirements-dev.txt    # 运行测试额外安装 Hypothesis
 ├─ .env.example
 └─ README.md
 ```
